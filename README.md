@@ -4,7 +4,7 @@
 
 **Big MoE models on two retired Tesla P100s. Loud fans, fast tokens.**
 
-[![Scream P100: Qwen4-35B-A3B at 145 tok/s writing and 1,681 reading, and four chats at once at 215 tok/s on q4e, our own engine; Inkling 2 Mini at 97 and 1,031 on its own engine, Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012, all on two Tesla P100 16 GB](docs/scream-p100-engines.jpg)](#-engines-and-models-at-a-glance)
+[![Scream P100 on two Tesla P100 16 GB: Qwen4-35B-A3B on two engines, strata-split-2 at 151.5 tok/s writing and 1,681 reading, and q4e, our own engine, at 152.5 and 1,729 with four chats at once at 209 tok/s; Inkling 2 Mini at 97 and 1,031 on its own engine; Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012 on strata-split-2](docs/scream-p100-engines.jpg)](#-engines-and-models-at-a-glance)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![GPU: 2× Tesla P100](https://img.shields.io/badge/GPU-2%C3%97%20Tesla%20P100%2016%20GB-76b900?logo=nvidia&logoColor=white)
