@@ -188,6 +188,9 @@ __device__ __forceinline__ void fold(half2 (&a)[TL][RL], float (&s)[TL][RL]) {
 // The tiled product of a problem P (its tiles, weight rows, token rows and epilogue: see Dense8, HcUp, MoeGU, MoeDown).
 // NT threads: RG row groups of RL rows (BM = RG RL weight rows) x NT / RG token groups of TL tokens (BT tokens). A k-step: the
 // block decodes BM x 64 weights and stages BT x 64 f16 activations; the next k-step's raw bytes are in flight meanwhile.
+// P::idle (Q4E_PF_TSKIP, the experts' tiles; 6 Dec, off by default): a token group past the tile's slots decodes and stages its
+// share and leaves the products out (its sums went nowhere: the epilogue writes the tile's slots only). An expert's last tile
+// is half empty on average and cost a whole one; a warp holds 32 / RG token groups, so whole warps drop out
 template <class P, int NT, int RG, int RL, int TL, int FOLD>
 __global__ void __launch_bounds__(NT) k_gemm(const P p) {
     constexpr int BM = RG * RL, BT = (NT / RG) * TL, UPT = 2 * BM / NT, XPT = BT * 8 / NT;
@@ -197,6 +200,7 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
     typename P::Tile c;
     if (!p.template setup<BM, BT>(c)) return;
     const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG;
+    const bool idle = p.idle(c, ti * TL);
     const uint4* xp[XPT];
 #pragma unroll
     for (int j = 0; j < XPT; ++j) xp[j] = p.xrow(c, (tid + j * NT) >> 3);
@@ -246,6 +250,7 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
         __syncthreads();
         if (k0 + KS < p.K) fetch(k0 + KS);
 #endif
+        if (idle) continue;
         int cc = tid & 7;
 #pragma unroll
         for (int st = 0; st < 8; ++st) {
@@ -299,6 +304,7 @@ struct Dense8 {
         c.z = blockIdx.z;
         return c.nt > 0;
     }
+    __device__ bool idle(const Tile&, int) const { return false; }
     __device__ void wload(const Tile& c, int lr, int h, int k0, Raw& r) const { q8_load(q, d, ldw, min(c.r0 + lr, M - 1), c.z * K + k0, h, r); }
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
     __device__ const uint4* xrow(const Tile& c, int tl) const {
@@ -345,6 +351,7 @@ struct HcUp {
         c.nt = min(BT, T - c.t0);
         return c.nt > 0;
     }
+    __device__ bool idle(const Tile&, int) const { return false; }
     __device__ void wload(const Tile& c, int lr, int h, int k0, Raw& r) const { q8_load(q, d, LR, (lr & 3) * N + ((c.r0 + lr) >> 2), k0, h, r); }
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (lo + (size_t) (c.t0 + tl) * LR) : nullptr; }
@@ -373,11 +380,13 @@ struct HcUp {
 };
 
 // A chunk's experts: list holds each expert's slots (t * 8 + k: token t's k-th choice) in token order, tiles[i] = (expert, first
-// index into list, count) of up to BT slots of one expert, *ntiles of them
+// index into list, count) of up to BT slots of one expert, *ntiles of them. skip (Q4E_PF_TSKIP): k_gemm's token groups past a
+// tile's count leave the products out
 struct MoeTiles {
     const int* list;
     const int4* tiles;
     const int* ntiles;
+    int skip;
 };
 // the experts' gate and up (this card's 256 rows of each): a tile's local row lr is gate (lr / 4 even) or up (odd) row
 // r0 + (lr / 8) 4 + lr % 4, so a lane's 8 rows are 4 gate rows and the same 4 up rows; h[slot][r] = silu(gate) up hscale (f16)
@@ -403,6 +412,7 @@ struct MoeGU {
         c.r0 = blockIdx.y * (BM / 2);
         return true;
     }
+    __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
         const uint8_t* m = ((lr >> 2) & 1) ? U : G;
         kq_load<TY>(m + (size_t) c.e * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb, k0, h_, r);
@@ -448,6 +458,7 @@ struct MoeDown {
         c.r0 = blockIdx.y * BM;
         return true;
     }
+    __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
         kq_load<TY>(W + (size_t) c.e * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r);
     }
@@ -975,6 +986,10 @@ __global__ void k_pf_ple_hist(const float* __restrict__ xn, float* __restrict__ 
 __global__ void k_pf_add(const float* __restrict__ mine, const float* __restrict__ theirs, float* __restrict__ full, int c, size_t n) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         full[i] = c == 0 ? mine[i] + theirs[i] : theirs[i] + mine[i];
+}
+// f16 of n values as HcUp makes mixed_h from mixed (Q4E_PF_HCSPLIT: the rows of mixed copied from the other card)
+__global__ void k_pf_f16(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) y[i] = __float2half_rn(x[i]);
 }
 
 // ---------------------------------------------------------------- QSA over a chunk (the tokens at QSA_LONG and after)

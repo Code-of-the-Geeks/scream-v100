@@ -2,11 +2,12 @@
 
 [← back to the README](../README.md)
 
-> ⚠️ **Measured on one machine only** (two Tesla P100 16 GB, 125 W a card). Reports are welcome.
+> ⚠️ **Measured on one machine only** (two Tesla P100 16 GB). Reports are welcome.
 
-**q4e** is an inference engine we wrote from scratch for **Qwen4-35B-A3B** (Unsloth's UD-Q4_K_XL) on two Tesla P100 16 GB,
-made for **serving several conversations at the same time**: up to four decode together in one window, each with its own
-drafts (the model's MTP layer and prompt lookup), and every answer is the one that conversation gets alone, bit for bit.
+**q4e** is an inference engine we wrote from scratch for **Qwen4-35B-A3B** (Unsloth's UD-Q4_K_XL) on two Tesla P100 16 GB.
+It serves **several conversations at the same time**: up to four decode together in one window, each with its own drafts
+(the model's MTP layer and prompt lookup), and every answer is the one that conversation gets alone, bit for bit. Since 7 Dec
+2026 it is also faster than `strata-split-2` for **one conversation** on fresh writing, code edits and every long read.
 
 It holds no Strata code. Strata's server (v0.2.9, taught Qwen4 by `engine-q35/serve_qwen4.py`) runs it over Strata's engine
 line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming and reasoning efforts are the same as with
@@ -14,34 +15,56 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming and reaso
 
 **Which engine for Qwen4-35B-A3B?**
 
-- One conversation at a time (one user, one agent): `strata-split-2`, [docs/QWEN4-35B.md](QWEN4-35B.md). It is faster on
-  code edits and long reads, and it reads pictures.
-- Several at once (a chat app and a coding agent together, a small team, a few agents): **q4e**.
+- Text, one conversation or several: **q4e**.
+- Pictures: `strata-split-2`, [docs/QWEN4-35B.md](QWEN4-35B.md) (q4e reads no pictures yet). It also still writes a little
+  faster right after a long read and at 30k-137k of context (below).
 
-## Numbers
+## Numbers (7 Dec 2026, 185 W a card)
 
-Same machine and server, 768k profile, `--batch 4`, 125 W a card, temperature 0. Fresh answers (400 tokens) and file edits
-(a Python and a Markdown file, two edits each, 700-1,400 tokens), sent all at once; tok/s in all over the group's wall time,
-prompt reads included (in brackets: the sum of the conversations' own decode rates). Medians of five runs of q4e, means of
-two runs of Strata.
+Both engines on the same machine, in the same window, through Strata's server, 768k profiles, temperature 0, both started
+under `numactl --interleave=all` (see [Two-socket boards](#two-socket-boards)). q4e: the release profile
+(`profile/qwen4-35b-q4e-768k.template.json`, `--batch 4`, its switches below). `strata-split-2`: its own 768k profile. Two
+runs each; every run's host memory checked for reclaim (none).
+
+**One conversation** (fresh answers of 400 tokens; code edits of a Python and a Markdown file; one 36k prompt read at once and
+the answer written right after it):
+
+| | **q4e** | `strata-split-2` |
+|---|---:|---:|
+| Fresh writing | **147.1** | 146.2 |
+| Code edits (Py / Md) | **306.7 / 321.5** | 273.7 / 286.7 |
+| Reading 36k tokens | **1,999** (2,143 without `--batch`) | 1,911 |
+| Writing right after it | 130.1 | **138.3** |
+
+Without `--batch` the read takes chunks of 4,096 tokens instead of 2,048 (the extra slots take that memory); the 36k
+conversation then no longer fits the cards' cache, and the writing after it is 127.7.
+
+**Long conversations** (a prompt read at that depth, reading / writing tok/s; Strata re-uses 16,384 tokens of its
+conversation cache at 137k, q4e reads all of it):
+
+| Context | **q4e** | `strata-split-2` |
+|---|---|---|
+| 30k | **1,984** / 125.6 | 1,936 / **127.8** |
+| 137k | **1,930** / 112.5 | 1,842 / **123.4** |
+| 266k | **1,744 / 117.2** | 1,628 / 110.7 |
+| 529k | **1,409 / 114.1** | 1,367 / 97.3 |
+| 748k | **1,132 / 102.5** | 1,084 / 85.6 |
+
+**Several conversations at once** (`--batch 4` on both; fresh answers and file edits sent all at once; tok/s in all over the
+group's wall time, prompt reads included; means of two runs, which move by up to 10 % with the order the prompts get read
+in):
 
 | Conversations at once | **q4e** | `strata-split-2 --batch 4` |
-|---|---|---|
-| 1, fresh | 145 | 145 |
-| 2, fresh | **170.9** (203.4) | 167.9 (181.3) |
-| 4, fresh | **214.5** (227.2) | 197.4 (217.2) |
-| 1, edits (Py / Md) | 254 / 265 | **272 / 285** |
-| 2, edits | 225.5 (235.1) | **243.9** (254.7) |
-| 4, edits | **237.2** (277.3) | 227.2 (246.7) |
+|---|---:|---:|
+| 2, fresh | **185.8** | 168.3 |
+| 4, fresh | **221.9** | 199.2 |
+| 2, edits | **280.7** | 248.9 |
+| 4, edits | **307.2** | 229.6 |
 | Same answers as alone | **all** | fresh 0 of 6, edits 4 of 6 |
 
-The totals move by up to 12 % from one run to the next (the order the prompts get read in). With Strata's own batching the
-fresh answers part from the ones they get alone after about 30 tokens: its windows do not give each row the same sums in
-every window size. q4e's do.
-
-**One conversation at a time** through the same profile (the server runs a lone conversation on q4e's single-conversation
-path): fresh writing 145 tok/s, edits 254 / 265 tok/s, a 36k read at 1,497 tok/s. `strata-split-2` with its own 768k
-profile: 145, 272 / 285 and 1,681.
+With Strata's own batching the fresh answers part from the ones they get alone after about 30 tokens: its windows do not
+give each row the same sums in every window size. q4e's do. At 125 W a card (6 Dec's build) q4e did 170.9 / 214.5 fresh and
+225.5 / 237.2 edits; Strata 167.9 / 197.4 and 243.9 / 227.2.
 
 ## How the conversations share a window
 
@@ -137,6 +160,31 @@ bash run.sh /data/qwen4-35b-q4e                                            # Ope
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
 | `Q4E_XCHG=host` | P2P | exchanges through pinned host memory |
 
+Switches added on 7 Dec, each off without the profile, each keeping every bit (the same tokens and logits as with all of them
+off). The release profile turns them on:
+
+| Variable | Profile | What |
+|---|---|---|
+| `Q4E_PF_HCSPLIT=1` | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
+| `Q4E_PF_TSKIP=1` | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
+| `Q4E_PF_GDNSIDE=2` | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
+| `Q4E_SELR=1` | 1 | QSA's one-block selection reads a token's scores once |
+| `Q4E_ON=scorep` | on | QSA's block scores in the windows with the next tile of keys in flight (4.8-6.6x faster kernel; 137k −1.1 ms a window) |
+| `Q4E_ON=kvrows` | on | past the cards' K/V cache, the attention reads its rows straight from the fill's list |
+| `Q4E_ON=selfast` | on | QSA's deep selection writes its list from a bitmap instead of sorting it (137k −0.14 ms a window) |
+
+`engine-q4e/DEPTH.md` describes where a window's time goes at depth and the switches for the indexer. `engine-q4e/bench/`
+has the microbenchmarks that time the new kernels against the old ones and check every word they write (`mb_score.cu`,
+`mb_sel.cu`).
+
+### Two-socket boards
+
+On a board with two CPUs each card hangs off one socket and its memory (here card 0 on node 0, card 1 on node 1). Started
+on one node only, the engine's host memory (K/V tier, token tables, parked conversations, the model's page cache) filled
+that node while the other stayed free; the kernel then evicted the page cache and swapped, and writing scattered by up to
+20 % from run to run. `run.sh` therefore starts the server under `numactl --interleave=all` when the machine has more than
+one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install it with `apt install numactl`.
+
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
 
@@ -147,7 +195,8 @@ with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those l
   conversation is writing in slot 0 is read in a free extra slot (a 12,200-token conversation writing, two short questions
   read in 160 ms each and answered alongside it). A fifth conversation, or a second one longer than an extra slot while slot
   0's is writing, waits: Strata's server retries for about 12 s, then answers 503 "try again".
-- One conversation alone is a little slower than `strata-split-2` on edits and long reads (above).
+- One conversation writes a little slower than on `strata-split-2` right after a long read and at 30k-137k of context
+  (above); everywhere else it is as fast or faster.
 - Two cards only.
 
 ## Credits

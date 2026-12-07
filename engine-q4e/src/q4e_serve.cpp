@@ -926,7 +926,15 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         }
         inp->begin(seq);
         try {
-            e.batch_hold();   // the decoding slots (if any) wait while this one runs alone
+            try {
+                e.batch_hold();   // the decoding slots (if any) wait while this one runs alone
+            } catch (const std::runtime_error& ex) {   // slot 0's decoding conversation has nowhere to go: refused, the engine as it was
+                const std::string w = ex.what();
+                if (w.rfind("refused: ", 0) != 0) throw;
+                o.say("ERR GEN: " + w.substr(9));
+                inp->end();
+                continue;
+            }
             e.batch_adopt(r.ids.data(), (int) r.ids.size());
             const auto t0 = Clock::now();
             const std::vector<int>& h = e.tokens();

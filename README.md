@@ -14,7 +14,7 @@
 ![API: OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20work-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/megla123)
 
-[🏁 **Engines at a glance**](#-engines-and-models-at-a-glance) · [🆕 **Qwen4-35B-A3B**](docs/QWEN4-35B.md) · [👥 **q4e: several chats at once**](#-several-conversations-at-once-q4e) · [🦑 **Inkling 2 engine**](#-inkling-2-mini-an-engine-of-its-own) · [Quick start](#-quick-start) · [Speed](#-speed) · [Models](#-models) · [2× M40 test build](#-test-build-two-tesla-m40-24-gb) · [Hy4 test build](#-test-build-tencent-hy4-flash) · [How it works](#-how-it-works) · [Full guide](docs/GUIDE.md)
+[🏁 **Engines at a glance**](#-engines-and-models-at-a-glance) · [🆕 **Qwen4-35B-A3B**](docs/QWEN4-35B.md) · [👥 **q4e: several chats at once**](#-q4e-one-chat-or-several) · [🦑 **Inkling 2 engine**](#-inkling-2-mini-an-engine-of-its-own) · [Quick start](#-quick-start) · [Speed](#-speed) · [Models](#-models) · [2× M40 test build](#-test-build-two-tesla-m40-24-gb) · [Hy4 test build](#-test-build-tencent-hy4-flash) · [How it works](#-how-it-works) · [Full guide](docs/GUIDE.md)
 
 </div>
 
@@ -30,7 +30,7 @@ temperature 0, one request at a time, with the MTP drafter and prompt lookup on.
 | Engine | Model | ✍️ Writing | ✏️ Edits (Py / Md) | 📖 Reading | Context | RAM | Answers |
 |---|---|---:|---:|---:|---|---|---|
 | 🆕 **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [**Qwen4-35B-A3B**](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active | **145.2** | **272 / 285** | **1,681** | 768k | 64 GB | no lossy switch ¹ |
-| 👥 **`q4e`**, our own engine,<br>**several chats at once**<br>`bash engine-q4e/build.sh` | [Qwen4-35B-A3B](docs/Q4E.md) · UD-Q4_K_XL<br>4 chats at once: **215 tok/s** in all ⁴ | 145 | 254 / 265 | 1,497 | 768k | 64 GB | exact |
+| 👥 **`q4e`**, our own engine,<br>**one chat or several**<br>`bash engine-q4e/build.sh` | [Qwen4-35B-A3B](docs/Q4E.md) · UD-Q4_K_XL<br>4 chats at once: **222 tok/s** in all ⁴ | **147.1** ⁴ | **307 / 321** ⁴ | **1,999** ⁴ | 768k | 64 GB | exact |
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ² | 170.6 / 167.6 | 796 ² | 256k / 512k | small: the model is in VRAM | exact |
 | **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
 | | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
@@ -47,8 +47,10 @@ ran at 185 W. Qwen4-35B-A3B's first tokens match llama.cpp's to a median KL of 0
 ² Inkling 2 Mini's own numbers: 97.2 tok/s writing on its 56-prompt set and 1,031 tok/s reading a 4k prompt. It also runs
 on one P100 at 49 tok/s, and 4-6 chats at once write 136-166 tok/s in all. ([docs/INKLING2.md](docs/INKLING2.md))<br>
 ³ A 14,302-token prompt. With its f16 sums (`HY4_PF_F16=7`) it reads at 442.<br>
-⁴ Four fresh answers sent at once; four code edits at once write 237 tok/s in all. `strata-split-2` with its own batching:
-197 and 227. ([Several conversations at once](#-several-conversations-at-once-q4e), [docs/Q4E.md](docs/Q4E.md))
+⁴ q4e's row at **185 W** a card (7 Dec), measured in the same window as `strata-split-2` at 185 W: 146.2 / 274 / 287 /
+1,911. Four fresh answers sent at once: 222 tok/s in all; four code edits at once 307 (`strata-split-2` with its own
+batching: 199 and 230). Writing right after the long read: q4e 130, `strata-split-2` 138. ([q4e](#-q4e-one-chat-or-several),
+[docs/Q4E.md](docs/Q4E.md))
 
 The engines come from four places:
 
@@ -62,8 +64,8 @@ The engines come from four places:
 **Which one?**
 
 - **Qwen4-35B-A3B** is the fastest. All of its experts fit on the cards, it has the longest context, and it needs only 64 GB of RAM.
-  - For several chats at once (a chat app and a coding agent together, a few users), run it on **q4e**: up to four write
-    together, each with its own drafts, and every answer is the one it gets alone.
+  - For text, run it on **q4e**, our own engine: the fastest on fresh writing, code edits and long reads, and up to four
+    chats write together, each with its own drafts, every answer the one it gets alone. For pictures, `strata-split-2`.
 - **Flash-Next 125B** is the biggest model. Its experts stream from RAM over PCIe, and it reads pictures.
 - **Inkling 2 Mini** runs on our own engine.
   - The whole model sits in VRAM.
@@ -87,10 +89,14 @@ The rest of this page is mostly about `strata-split-2`.
   - A 768k context in 64 GB of RAM.
   - llama.cpp does 42 / 554 on the same two cards.
   - [What it is and how to run it](docs/QWEN4-35B.md).
+- ⚡ **`q4e` passes `strata-split-2` (7 Dec 2026, 185 W a card, both measured in the same window):** fresh writing
+  **147.1** (146.2), code edits **307 / 321** (274 / 287), a 36k read at **1,999 tok/s** (1,911), and every long read from 30k
+  to 748k; writing at 266k-748k **+6 to +20 %**. Every new switch keeps the bits. Still behind: writing right after a long
+  read (130 vs 138) and at 30k-137k. [Numbers](docs/Q4E.md#numbers-7-dec-2026-185-w-a-card).
 - 👥 **Several chats at once on `q4e` (6 Dec 2026):** our own engine for Qwen4-35B-A3B, written from scratch. Four chats share
   each step on the cards, each with its own MTP and prompt-lookup drafts, and every answer is bit for bit the one it gets
-  alone. Four fresh answers at once: **215 tok/s** in all; four code edits **237** (Strata's own batching: 197 / 227).
-  [Numbers and how](#-several-conversations-at-once-q4e).
+  alone. At 185 W: four fresh answers at once **222 tok/s** in all, four code edits **307** (Strata's own batching: 199 / 230).
+  [Numbers and how](#-q4e-one-chat-or-several).
 - 🦑 **Inkling 2 Mini on an engine of its own (`ink2`):** the whole model in VRAM, every sum exact, **97.2 tok/s writing,
   1,031 tok/s reading, ~100 tok/s on code edits**, 256k or 512k context, pictures, and a chat's next turn in 0.76 s. llama.cpp
   does 13.0 / 143 on the same two cards. [Numbers](#inkling-2-mini-ink2-on-the-same-two-cards) · [what it is](#-inkling-2-mini-an-engine-of-its-own).
@@ -257,24 +263,29 @@ One data folder holds one profile, so give each model its own folder (`--models`
 expert types have no P100 kernels here (Q6_K, Q3_K, Q2_K, ...) run slower than Strata itself, or not at all. On other
 cards, use [Strata](https://github.com/Niko1221/Strata).
 
-## 👥 Several conversations at once: q4e
+## 👥 q4e: one chat or several
 
-> ⚠️ **Measured on one machine only** (two Tesla P100 16 GB, 125 W a card). Reports are welcome.
+> ⚠️ **Measured on one machine only** (two Tesla P100 16 GB). Reports are welcome.
 
-`q4e` (`engine-q4e/`) is our own engine for Qwen4-35B-A3B, written from scratch, for serving **several conversations at the
-same time**: a chat app and a coding agent together, a few users, a few agents. Up to four write together on the two cards,
-each with its own drafts, and every answer is bit for bit the one that conversation gets alone. Strata's server runs it, so
-the API is the same.
+`q4e` (`engine-q4e/`) is our own engine for Qwen4-35B-A3B, written from scratch. It serves one conversation or **several
+at the same time** (a chat app and a coding agent together, a few users, a few agents): up to four write together on the two
+cards, each with its own drafts, and every answer is bit for bit the one that conversation gets alone. Strata's server runs
+it, so the API is the same.
 
-One, two and four conversations at once, through Strata's server with the 768k profile, tok/s in all (prompt reads
-included; medians of five runs, of two for Strata, which move by up to 12 % from run to run):
+Through Strata's server with the 768k profiles, 185 W a card, both engines in the same window (7 Dec 2026); tok/s, means of
+two runs (several conversations: in all over the group's wall time, prompt reads included):
 
-| At once | Fresh answers, **q4e** | `strata-split-2 --batch 4` | Code edits, **q4e** | `strata-split-2 --batch 4` |
-|---|---:|---:|---:|---:|
-| 1 | 145 | 145 | 254 / 265 | **272 / 285** |
-| 2 | **171** | 168 | 226 | **244** |
-| 4 | **215** | 197 | **237** | 227 |
-| The same answers as alone | all | none of 6 | all | 4 of 6 |
+| | **q4e** | `strata-split-2` |
+|---|---:|---:|
+| One chat: fresh writing | **147.1** | 146.2 |
+| One chat: code edits (Py / Md) | **307 / 321** | 274 / 287 |
+| One chat: a 36k read | **1,999** | 1,911 |
+| One chat: writing right after it | 130.1 | **138.3** |
+| One chat at 137k / 529k / 748k: reading | **1,930 / 1,409 / 1,132** | 1,842 / 1,367 / 1,084 |
+| One chat at 137k / 529k / 748k: writing | 112.5 / **114.1 / 102.5** | **123.4** / 97.3 / 85.6 |
+| 2 / 4 chats at once: fresh | **186 / 222** | 168 / 199 (`--batch 4`) |
+| 2 / 4 chats at once: code edits | **281 / 307** | 249 / 230 (`--batch 4`) |
+| The same answers as alone | all | fresh none of 6, edits 4 of 6 |
 
 - **One window for every conversation.** Each step on the cards holds up to 16 rows: each conversation's next token and its
   drafts. The parts of the model that do not depend on the conversation take all the rows at once; the attention, the GDN
@@ -286,10 +297,15 @@ included; medians of five runs, of two for Strata, which move by up to 12 % from
   drafts that pay (with four fresh answers it drops the MTP layer: rows cost more than its drafts bring).
 - **Conversations come back fast:** each one is parked in host memory before its slot is reused, and every prompt as read, so
   a chat's next turn or a prompt sent again reads only what is new (a 1,443-token prompt sent again: 33 ms).
-- **Limits:** no pictures; one conversation can be 768k long, the other three 8,192 tokens each on 16 GB cards (a short
-  prompt that comes while a longer one is writing is read by the windows, which can change its first tokens a little); one
-  conversation alone is a little slower than on `strata-split-2` (code edits, long reads), which stays the engine for one
-  conversation at a time.
+- **Every switch keeps the bits.** The 7 Dec speedups (the read's mixers split between the cards, empty expert groups
+  skipped, QSA's scores with the next keys in flight, its selection from a bitmap, ...) give the same tokens and logits as
+  without them; [docs/Q4E.md](docs/Q4E.md#settings) lists them.
+- **Two-socket boards:** `run.sh` starts the server under `numactl --interleave=all` when the machine has more than one NUMA
+  node ([why](docs/Q4E.md#two-socket-boards)).
+- **Limits:** no pictures yet (use `strata-split-2` for them); one conversation can be 768k long, the other three 8,192 tokens
+  each on 16 GB cards (a short prompt that comes while a longer one is writing is read by the windows, which can change its
+  first tokens a little); one conversation writes a little slower than on `strata-split-2` right after a long read and at
+  30k-137k.
 
 ```bash
 bash engine-q4e/build.sh
@@ -438,7 +454,7 @@ settles. What has and has not been tested is in [Known limitations](docs/GUIDE.m
 | [Branch `poc-4x-p100`](https://github.com/Megla123/Scream-P100/tree/poc-4x-p100/docs/POC-4X.md) | ⚠️ **Unverified proof of concept**, never run on four cards: a build for four P100 behind one PCIe switch (`build.sh --4x`) |
 | [Branch `m40-2x`](https://github.com/Megla123/Scream-P100/blob/m40-2x/docs/M40.md) | ⚠️ **Test build** for two Tesla M40 24 GB (sm_52), measured on one machine only: IQ3_XXS, 256k, 32 GB of RAM (`build.sh --m40`) |
 | [docs/QWEN4-35B.md](docs/QWEN4-35B.md) | 🆕 Alibaba's Qwen4-35B-A3B on the same two P100, the split engine built for its sizes (`MODEL=q35`), measured on one machine only: UD-Q4_K_XL with every expert on the cards, 145 tok/s writing, ~1,680 tok/s reading, 768k context, 64 GB of RAM |
-| [docs/Q4E.md](docs/Q4E.md) | 👥 **q4e**, our own engine for Qwen4-35B-A3B, for **several conversations at once** (`engine-q4e/`), measured on one machine only: four chats share each window, each with its own drafts, the same answers as alone; 215 tok/s in all for four fresh answers, 237 for four code edits; 768k context, 64 GB of RAM |
+| [docs/Q4E.md](docs/Q4E.md) | 👥 **q4e**, our own engine for Qwen4-35B-A3B, for **one conversation or several at once** (`engine-q4e/`), measured on one machine only: at 185 W one chat writes 147 tok/s, edits code at 307 / 321 and reads 36k tokens at 1,999 tok/s; four chats share each window, each with its own drafts, the same answers as alone, 222 tok/s in all for four fresh answers, 307 for four code edits; 768k context, 64 GB of RAM |
 | [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~97 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
 | [Branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md) | ⚠️ **Test build** for Tencent Hy4 flash on the same two P100, an engine of its own, measured on one machine only: IQ3_XXS, 64k, 96 GB of RAM, 337 / 442 tok/s reading (`engine-hy4/`) |
 | [NOTICE.md](NOTICE.md) · [docs/PROVENANCE.md](docs/PROVENANCE.md) · [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) | What is ours and what is Strata's, file by file and line by line |
@@ -447,6 +463,12 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
 
 ## 📰 News
 
+- **7 Dec 2026:** ⚡ **`q4e` passes `strata-split-2` for one conversation too** (185 W a card, both in the same window): fresh
+  writing 147.1 vs 146.2, code edits 307 / 321 vs 274 / 287, a 36k read at 1,999 vs 1,911 tok/s, every long read from 30k to
+  748k faster, writing at 266k-748k +6 to +20 %; four chats at once 222 / 307 tok/s in all (fresh / edits). Seven new
+  switches, each keeping every bit, on in the release profile ([docs/Q4E.md](docs/Q4E.md#settings)); `run.sh` interleaves
+  host memory over both sockets of two-socket boards. Still behind: writing right after a long read and at 30k-137k; no
+  pictures yet.
 - **6 Dec 2026:** 👥 **`q4e`, our own engine for Qwen4-35B-A3B, serves several conversations at once.** Written from scratch
   (`engine-q4e/`), served by Strata v0.2.9's server (`setup.sh --model qwen4_35b --engine q4e`).
   - Up to four conversations share each step on the cards, each with its own MTP and prompt-lookup drafts. Every answer is
@@ -456,7 +478,7 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
     answers differ from the ones they get alone.
   - Conversations are parked in host memory between turns, so a chat's next turn reads only what is new.
   - `strata-split-2` stays the engine for one conversation at a time (faster on code edits and long reads, and it reads
-    pictures). [Several conversations at once](#-several-conversations-at-once-q4e) · [docs/Q4E.md](docs/Q4E.md).
+    pictures). [Several conversations at once](#-q4e-one-chat-or-several) · [docs/Q4E.md](docs/Q4E.md).
 
 - **5 Dec 2026:** ⚡ **Qwen4-35B-A3B writes 20 % faster and reads 6 % faster, the same answers.** Three changes in its
   build, measured back to back on our two P100 at 125 W a card with the 768k profile, through Strata's server:
