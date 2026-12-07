@@ -322,7 +322,8 @@ qwen4_mtp_update() {
   local p=$MODELS/$f
   [ -f "$p" ] && [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ] || return 0
   local h
-  h=$(tail -c +$((a + 1)) "$p" | head -c $((b - a)) | sha256sum | cut -d' ' -f1)
+  # dd reads the run and stops: tail | head ended tail with SIGPIPE, and pipefail the script with 141 (#44)
+  h=$(dd if="$p" iflag=skip_bytes,count_bytes skip="$a" count=$((b - a)) bs=4M status=none | sha256sum | cut -d' ' -f1)
   [ "$h" = "$QWEN4_MTP_OLD" ] || return 0   # the new run already, or another file (its SHA-256 check below says so)
   if [ "$CHECK" = 1 ]; then todo "update $f to Qwen4's MTP update of 7 Dec (594 MB)"; return 0; fi
   say "$f: Qwen4's MTP update of 7 Dec 2026, downloading the draft layer's 594 MB"
@@ -334,7 +335,7 @@ qwen4_mtp_update() {
     || die "$p.mtp is not the new MTP layer; delete it and run again"
   dd if="$p.mtp" of="$p" bs=4M oflag=seek_bytes seek="$a" conv=notrunc,fsync status=none || die "writing $p failed"
   rm -f "$p.mtp"
-  [ -f "$MODELS/.verified" ] && sed -i "/^$f /d" "$MODELS/.verified"   # checked whole again below
+  if [ -f "$MODELS/.verified" ]; then sed -i "/^$f /d" "$MODELS/.verified"; fi   # checked whole again below
 }
 [ "$MODEL" = qwen4_35b ] && qwen4_mtp_update
 for f in "${NEEDED[@]}"; do
