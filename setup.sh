@@ -435,9 +435,16 @@ else
   [ -x "$HOSTCC" ] || HOSTCC=$(command -v gcc || true)
   [ -n "$HOSTCC" ] || die "no C compiler for the picture encoder (install gcc-13)"
   say "building the picture encoder (nvcc $CUDA_VER, $HOSTCXX)"
+  # strata-vision's default (STRATA_PORTABLE=ON) has an AVX2 floor; on a CPU without AVX2 (Xeon E5 v1 / v2, #33) it is built for
+  # this CPU instead, as Strata's setup.py does everywhere (STRATA_PORTABLE=OFF). Other CPUs keep the portable build as before
+  native=()
+  if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+    native=(-DSTRATA_PORTABLE=OFF)
+    say "this CPU has no AVX2: the picture encoder is built for it (STRATA_PORTABLE=OFF)"
+  fi
   cmake -S "$STRATA/tools/vision" -B "$STRATA/build-vision" -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$GG" \
     -DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_CUDA_COMPILER="$NVCC" \
-    -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_C_COMPILER="$HOSTCC" -DCMAKE_CXX_COMPILER="$HOSTCXX"
+    -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_C_COMPILER="$HOSTCC" -DCMAKE_CXX_COMPILER="$HOSTCXX" ${native[@]+"${native[@]}"}
   nice -n 10 cmake --build "$STRATA/build-vision" --target strata-vision -j "${JOBS:-6}"
   [ -x "$VISION" ] || die "the build gave no $VISION"
 fi
