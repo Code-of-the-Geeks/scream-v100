@@ -17,8 +17,8 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming and reaso
 **Which engine for Qwen4-35B-A3B?**
 
 - Several conversations at once, code edits, long conversations (266k and more): **q4e**.
-- Pictures: `strata-split-2`, [docs/QWEN4-35B.md](QWEN4-35B.md) (q4e reads no pictures yet). It also writes faster right
-  after a long read and at 30k-137k of context (below). On fresh writing the two are even.
+- `strata-split-2` ([docs/QWEN4-35B.md](QWEN4-35B.md)) writes faster right after a long read and at 30k-137k of context
+  (below). On fresh writing the two are even. Both read pictures.
 
 ## Numbers (7 Dec 2026, 125 W a card)
 
@@ -220,9 +220,23 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
 
+## Pictures
+
+The profile runs Strata's picture encoder (`strata-vision`, Unsloth's `mmproj-F16.gguf`, on the CPU) as for `strata-split-2`;
+`setup.sh --engine q4e` downloads the projector and builds the encoder unless `--no-pictures`. The engine takes `GENI` /
+`BGENI` (`--vision`): a picture's rows replace the input vectors of its image-pad tokens, PLE reads its cells as the image token,
+and attention and QSA's indexer rotate by the picture's three-part positions (time, height, width: Qwen's interleaved M-RoPE,
+sections 11 / 11 / 10). Each conversation slot keeps its pictures' positions, so a conversation with pictures may move between
+slots or be parked and come back. Text without pictures runs the same values as before (the same bits).
+
+Checked on 7 Dec 2026 (125 W, the 768k profile): the 12 picture requests of PR #26's test (a receipt, shapes, a chart with and
+without reasoning, two pictures in one request, a follow-up question, a 1920 x 1080 screenshot, a tool call from it, a dense
+1600 x 900 card, a picture inside 170,000 characters of text) all answered right, as with `strata-split-2`; 6 of the 12 answers
+are the same to the character, the others part after a few tokens, as text does between the two engines. Picture requests
+sent at the same time as others (moved into a slot while writing, read beside another conversation) answered the same as alone.
+
 ## Limits
 
-- No pictures (use `strata-split-2`).
 - With the 768k profile on 16 GB cards, the extra slots hold 8,192 positions each. A short prompt that comes while a long
   conversation is writing in slot 0 is read in a free extra slot (a 12,200-token conversation writing, two short questions
   read in 160 ms each and answered alongside it). A fifth conversation, or a second one longer than an extra slot while slot

@@ -59,6 +59,8 @@ inline int ctx_round(long n) { return (int) std::max(4096L, (n + 255) / 256 * 25
 // conversation slots the K/V's allocation leaves room for (serve --batch, set before an Engine is made): KV_SLOTS - 1 extra slots of
 // KV_SLOT_CTX positions each (their K/V, pooled keys and recurrent states on the cards)
 inline int KV_SLOTS = 1, KV_SLOT_CTX = 16384;
+// pictures (serve --vision, set before an Engine is made): slot 0's rotary table on each card, MAXPOS x 3 ints (9.4 MB at 768k)
+inline bool VISION = false;
 // the dense attention kernels without QSA (k_attn_dec2 without graphs, k_w_attn with Q4E_OFF=attn3) keep scores for this many positions
 constexpr int DENSE_MAX = 32768;
 
@@ -320,6 +322,7 @@ struct Card {
     float* logits;
     // the token's inputs and the exchange
     int* d_pos = nullptr;          // this token's position
+    int* rtab = nullptr;           // slot 0's rotary table with an image (q4e_win.cuh RotTab; --vision: MAXPOS x 3 ints)
     unsigned* cnt = nullptr;       // this card's exchange count
     float* am = nullptr;           // its half's argmax: value, index (as float bits)
     float* x_slot = nullptr;       // where its partials go (host: mapped; p2p: in the other card)
@@ -346,6 +349,8 @@ struct Card {
     // d_sp. mtex / mtmex: the graphs of multi windows of T rows (any layout), the window's and the MTP layer's (the fold, a chain step)
     int nsl = 1;                      // slots
     SPtr* d_sp = nullptr;             // [(NL + 1) x nsl]: each layer's slots' states, the MTP layer's last
+    std::vector<SPtr> h_sp;           // d_sp's host copy
+    std::vector<int*> srt;            // slot s >= 1's rotary table (--vision: slot_ctx x 3 ints; slot 0's is rtab)
     MTab *d_mt = nullptr, *d_mtm = nullptr, *h_mt = nullptr, *h_mtm = nullptr;
     cudaGraphExec_t mtex[TS + 1] = {}, mtmex[TS + 1] = {};
     struct Slot {
@@ -830,7 +835,11 @@ struct Engine {
     std::unique_ptr<uint8_t[]> tok_own, ple_own;
     std::vector<uint64_t> ple_mult, ple_off, ple_voc;
     int ple_eos = 248044;
+    int ple_image = 248056;   // the image token: PLE's n-grams read an image cell as it (Strata, llama.cpp)
     std::vector<int> hist;   // the tokens so far (PLE's n-grams)
+    // each slot's pictures (7 Dec; ids at or above IMAGE_TOK in its tokens): their cells, grids and, while a read needs them, rows.
+    // They go where the slot's conversation goes (copy_slot, park_slot / unpark)
+    std::vector<std::vector<Image>> sgeo = std::vector<std::vector<Image>>(1);
     bool p2p = false, use_graph = true;
     bool fold_ok = false;   // the fold can run: card to card, the token table registered for the cards
     pf::Reader* pf = nullptr;   // prompts of more than pf_min tokens: all but the last in chunks (nullptr: Q4E_PF=0)
@@ -864,6 +873,7 @@ struct Engine {
         ple_off = g.ua("qwen4exp.ple.head_offsets");
         ple_voc = g.ua("qwen4exp.ple.head_vocab_sizes");
         ple_eos = (int) g.i("qwen4exp.ple.eos_token_id");
+        if (g.has("qwen4exp.ple.image_token_id")) ple_image = (int) g.i("qwen4exp.ple.image_token_id");
         const char* xm = std::getenv("Q4E_XCHG");
         // card to card by default (5 Dec: 8-byte words, the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); Q4E_XCHG=host:
         // through page-locked host memory
@@ -882,6 +892,7 @@ struct Engine {
             k[c].dev = c;
             load_card(k[c], g);
             CK(cudaMalloc(&k[c].d_pos, 4));
+            if (VISION) CK(cudaMalloc(&k[c].rtab, (size_t) MAXPOS * 3 * 4));   // before the K/V takes what is left
             CK(cudaMalloc(&k[c].cnt, 4));
             CK(cudaMemset(k[c].cnt, 0, 4));
             CK(cudaMalloc(&k[c].am, 8));
@@ -1210,6 +1221,7 @@ struct Engine {
     void reset_slot(int s) {
         if (s == 0) throw std::runtime_error("q4e: reset_slot is for the extra slots");
         slot_hist(s).clear();
+        set_slot_images(s, {});
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             const Card::Slot& S = kc.slots[(size_t) s];
@@ -1228,6 +1240,7 @@ struct Engine {
     }
     void reset() {
         hist.clear();
+        set_slot_images(0, {});
         ck_pos = -1;
         drop_hckpt(-1);
         for (auto& kc : k) {
@@ -1952,7 +1965,7 @@ struct Engine {
                         const MTab* mt = mtab(kc);
                         const SPtr* sp = kc.d_sp + (size_t) (Lover ? NL : il) * kc.nsl;
                         k_idx_kp<true><<<s_T, IDX_D, 0, kc.st>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, nullptr, nullptr, kc.d_T, mt, sp);
-                        k_idx_prep<true><<<dim3(IDX_H, s_T), IDX_D, 0, kc.st>>>(kc.w_iqk, L.idx_qn, kc.d_pos, ROPE_BASE, EPS, kc.w_iq, kc.d_T, mt);
+                        k_idx_prep<true><<<dim3(IDX_H, s_T), IDX_D, 0, kc.st>>>(kc.w_iqk, L.idx_qn, kc.d_pos, ROPE_BASE, EPS, kc.w_iq, kc.d_T, mt, sp);
                         k_idx_score_w<true><<<dim3(std::max(MAXPOS / 256 / kc.nsl, 1), kc.nsl), 256, (size_t) TMAX * IDX_H * IDX_D * 4, kc.st>>>(kc.w_iq, nullptr, kc.d_pos, kc.w_isc,
                                                                                                                   MAXPOS / 4, kc.d_T, nullptr, mt, sp);
                         k_idx_sel<true><<<s_T, 1024, 0, kc.st>>>(kc.w_isc, MAXPOS / 4, kc.d_pos, kc.w_pl, kc.w_pln, kc.d_T, 0, 0, mt);
@@ -2311,6 +2324,10 @@ struct Engine {
                 tab[(size_t) NL * nslot + s] = {nullptr, nullptr, nullptr, S.mKc, S.mVc, S.mKraw, S.mKpool};
             }
             kc.d_sp = (SPtr*) upload(tab.data(), tab.size() * sizeof(SPtr));
+            kc.h_sp = tab;   // (set_slot_images points a slot's rtab at its table)
+            sgeo.resize((size_t) nslot);
+            kc.srt.assign((size_t) nslot, nullptr);
+            for (int s = 1; s < nslot && VISION; ++s) CK(cudaMalloc(&kc.srt[(size_t) s], (size_t) slot_ctx * 3 * 4));
             CK(cudaMalloc(&kc.d_mt, sizeof(MTab)));
             CK(cudaMalloc(&kc.d_mtm, sizeof(MTab)));
             CK(cudaMemset(kc.d_mt, 0, sizeof(MTab)));
@@ -2371,6 +2388,7 @@ struct Engine {
             CK(cudaStreamSynchronize(kc.st));
         }
         slot_hist(to) = slot_hist(from);
+        set_slot_images(to, geo_upto(from, npos));   // its pictures' positions go with it
     }
     // ---- parked conversations (6 Dec; Q4E_PARK_MIB a card, 4000): a slot's conversation copied to page-locked host memory before
     // something writes over it, and back into a slot when a prompt starts with all of it (Strata's conversation cache does this for
@@ -2378,6 +2396,7 @@ struct Engine {
     // park: page-locking each one's own took ~125 ms of its ~130), first fit
     struct Parked {
         std::vector<int> toks;
+        std::vector<Image> geo;   // its pictures (no rows)
         uint8_t* h[2] = {};
         size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
         long used = 0;               // the last park or bring back (the oldest goes first)
@@ -2461,7 +2480,7 @@ struct Engine {
         }
         if (off == SIZE_MAX) return;
         Parked p;
-        p.toks = h, p.off = off, p.bytes = bytes, p.used = ++park_clock;
+        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock;
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
@@ -2515,6 +2534,7 @@ struct Engine {
         if (s == 0 && kv_tier && !kv_reident(npos)) kv_empty();
         sync();
         slot_hist(s) = p.toks;
+        set_slot_images(s, p.geo);
         if (s == 0) adopted();
         p.used = ++park_clock;
     }
@@ -2579,7 +2599,7 @@ struct Engine {
             if ((int) h.size() + lay[s] > (s == 0 ? MAXPOS : slot_ctx)) throw std::runtime_error("q4e: a slot is full");
             pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
             for (int j = 0; j < lay[s]; ++j, ++row) {
-                iq4nl_row(tok_data + (size_t) toks[row] * tok_embd->row_bytes(), N, k[0].h_wemb + row * N);
+                emb_row(toks[row], (int) h.size(), k[0].h_wemb + row * N, s);
                 ple_rows(toks[row], k[0].h_wple + row * N, h);
                 h.push_back(toks[row]);
             }
@@ -2668,7 +2688,8 @@ struct Engine {
         Acc acc{t_mtp, n_mtp};
         const int T = lay_tab(*k[0].h_mtm, lay, pos);
         if (T < 1 || !k[0].mtmex[T]) throw std::runtime_error("q4e: no MTP window of that layout");
-        for (int t = 0; t < T; ++t) iq4nl_row(tok_data + (size_t) toks[t] * tok_embd->row_bytes(), N, k[0].h_me + t * N);
+        for (int s = 0, t = 0; s < (int) lay.size(); ++s)   // row t: slot s's pair j, its token at pos[s] + j
+            for (int j = 0; j < lay[(size_t) s]; ++j, ++t) emb_row(toks[t], pos[s] + j, k[0].h_me + t * N, s);
         std::memcpy(k[1].h_me, k[0].h_me, (size_t) T * N * 4);
         *k[1].h_mtm = *k[0].h_mtm;
         for (auto& kc : k) {
@@ -2751,7 +2772,7 @@ struct Engine {
         const auto wt0 = std::chrono::steady_clock::now();
         if (T < 1 || T > TMAX) throw std::runtime_error("q4e: window size");
         for (int t = 0; t < T; ++t) {
-            iq4nl_row(tok_data + (size_t) toks[t] * tok_embd->row_bytes(), N, k[0].h_wemb + t * N);
+            emb_row(toks[t], pos0 + t, k[0].h_wemb + t * N);
             ple_rows(toks[t], k[0].h_wple + t * N);
             hist.push_back(toks[t]);
         }
@@ -2929,7 +2950,7 @@ struct Engine {
     };
     void mtp_window(const int* toks, int T, int pos0, int* draft) {
         Acc acc{t_mtp, n_mtp};
-        for (int t = 0; t < T; ++t) iq4nl_row(tok_data + (size_t) toks[t] * tok_embd->row_bytes(), N, k[0].h_me + t * N);
+        for (int t = 0; t < T; ++t) emb_row(toks[t], pos0 + t, k[0].h_me + t * N);   // (pairs: the token at pos0 + t)
         std::memcpy(k[1].h_me, k[0].h_me, (size_t) T * N * 4);
         for (auto& kc : k) {
             *kc.h_pos = pos0;
@@ -2985,13 +3006,14 @@ struct Engine {
 
     void ple_rows(int tok, float* e) { ple_rows(tok, e, hist); }
     void ple_rows(int tok, float* e, const std::vector<int>& h) {
-        // the token and its two predecessors; an EOS (or the sequence start) cuts the window
+        // the token and its two predecessors; an EOS (or the sequence start) cuts the window; an image cell is the image token
+        auto pt = [&](int t) { return t >= IMAGE_TOK ? ple_image : t; };
         int ctx[3];
-        ctx[0] = tok;
+        ctx[0] = pt(tok);
         bool cut = false;
         for (int s = 1; s < 3; ++s) {
             const int i = (int) h.size() - s;
-            const int t = cut || i < 0 ? -1 : h[i];
+            const int t = cut || i < 0 ? -1 : pt(h[i]);
             cut = cut || t < 0 || t == ple_eos;
             ctx[s] = cut ? ple_eos : t;
         }
@@ -3006,12 +3028,92 @@ struct Engine {
             }
         }
     }
+    // a token's input vector: its row of the token table, or for an image cell (slot's, at `cell`) the picture's encoder row
+    void emb_row(int tok, int cell, float* y, int slot = 0) const {
+        if (tok >= IMAGE_TOK) {
+            for (const Image& im : sgeo[(size_t) slot])
+                if (cell >= im.cell && cell < im.cell + im.n) {
+                    if (!im.rows) break;
+                    std::memcpy(y, im.rows + (size_t) (cell - im.cell) * N, (size_t) N * 4);
+                    return;
+                }
+            throw std::runtime_error("q4e: image cell " + std::to_string(cell) + " without its row");
+        }
+        if (tok < 0 || tok >= VOCAB) throw std::runtime_error("q4e: token " + std::to_string(tok) + " outside the vocabulary");
+        iq4nl_row(tok_data + (size_t) tok * tok_embd->row_bytes(), N, y);
+    }
+    // slot s's pictures (in order, cells of its conversation as the request numbers them): the rows for the reads, and the rotary
+    // table of the slot's whole context on both cards (as Strata's set_images); none: a cell's position is the cell again
+    void set_slot_images(int s, const std::vector<Image>& images) {
+        const int cap = s == 0 ? MAXPOS : slot_ctx;
+        int end = 0;
+        for (const Image& im : images) {
+            if (im.nx < 1 || im.ny < 1 || im.n != im.nx * im.ny) throw std::runtime_error("q4e: an image's cells are not its grid");
+            if (im.cell < end || im.cell + im.n > cap) throw std::runtime_error("q4e: images out of order or past the slot's context");
+            end = im.cell + im.n;
+        }
+        if (!images.empty() && !k[0].rtab) throw std::runtime_error("q4e: images need --vision");
+        std::vector<Image>& g = sgeo[(size_t) s];
+        const bool same = g.size() == images.size() && std::equal(images.begin(), images.end(), g.begin(), [](const Image& a, const Image& b) {
+                              return a.cell == b.cell && a.n == b.n && a.nx == b.nx && a.ny == b.ny;
+                          });
+        g = images;
+        if (same) return;   // the rows change, the positions do not
+        std::vector<int> tab;
+        if (!images.empty()) {
+            tab.resize((size_t) cap * 3);
+            int p = 0;
+            size_t i = 0;
+            for (int c = 0; c < cap;) {
+                if (i < images.size() && c == images[i].cell) {
+                    const Image& im = images[i++];
+                    for (int j = 0; j < im.n; ++j) {
+                        tab[(size_t) (c + j) * 3] = p;
+                        tab[(size_t) (c + j) * 3 + 1] = p + j / im.nx;
+                        tab[(size_t) (c + j) * 3 + 2] = p + j % im.nx;
+                    }
+                    c += im.n;
+                    p += std::max(im.nx, im.ny);
+                } else {
+                    tab[(size_t) c * 3] = tab[(size_t) c * 3 + 1] = tab[(size_t) c * 3 + 2] = p++;
+                    ++c;
+                }
+            }
+        }
+        for (auto& kc : k) {
+            CK(cudaSetDevice(kc.dev));
+            CK(cudaStreamSynchronize(kc.st));
+            int* dt = s == 0 ? kc.rtab : kc.srt[(size_t) s];
+            if (!tab.empty()) CK(cudaMemcpy(dt, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice));
+            if (s == 0) {
+                const RotTab rt{tab.empty() ? 0 : 1, kc.rtab};
+                CK(cudaMemcpyToSymbol(c_rot, &rt, sizeof rt));
+            }
+            if (kc.d_sp)   // the slot's entry in every layer's slot table (the multi windows)
+                for (int l = 0; l <= NL; ++l) {
+                    const size_t e = (size_t) l * kc.nsl + s;
+                    kc.h_sp[e].rtab = tab.empty() ? nullptr : dt;
+                    CK(cudaMemcpy(kc.d_sp + e, &kc.h_sp[e], sizeof(SPtr), cudaMemcpyHostToDevice));
+                }
+        }
+    }
+    void set_images(const std::vector<Image>& images) { set_slot_images(0, images); }
+    void drop_rows(int s) {   // the request's rows go away; the grids (the positions) stay
+        for (Image& im : sgeo[(size_t) s]) im.rows = nullptr;
+    }
+    // slot s's pictures up to position npos, rows left out (for its conversation's copy elsewhere)
+    std::vector<Image> geo_upto(int s, int npos) const {
+        std::vector<Image> v;
+        for (Image im : sgeo[(size_t) s])
+            if (im.cell < npos) im.rows = nullptr, v.push_back(im);
+        return v;
+    }
 
     // one token at position pos; returns the greedy next token; with out, the whole vocabulary's logits too
     int step(int tok, int pos, std::vector<float>* out) {
         if (!use_graph && MAXPOS > DENSE_MAX)   // Q4E_PROF past DENSE_MAX: windows only (--window)
             throw std::runtime_error("q4e: without graphs a token alone is dense: the context is at most " + std::to_string(DENSE_MAX));
-        iq4nl_row(tok_data + (size_t) tok * tok_embd->row_bytes(), N, k[0].h_emb);
+        emb_row(tok, pos, k[0].h_emb);
         ple_rows(tok, k[0].h_pe);
         std::memcpy(k[1].h_emb, k[0].h_emb, N * 4);
         std::memcpy(k[1].h_pe, k[0].h_pe, N * 4);
@@ -3110,6 +3212,12 @@ class Served : public ServeEngine {
     Served(Engine& en, bool mtp) : en(en), mtp(mtp), nx(TMAX), md(TMAX), lg(VOCAB) {}
     int vocab() const override { return VOCAB; }
     int max_context() const override { return MAXPOS; }
+    int image_pad() const override { return VISION ? en.ple_image : -1; }
+    int image_width() const override { return VISION ? N : 0; }
+    // the next read's pictures: the read gives them to the slot it reads in (prefill: engine slot 0, read_in_slot: its slot),
+    // after the conversations moved; the rows go after the read
+    void set_images(const std::vector<Image>& images) override { pimg = images; }
+    std::vector<Image> pimg;
     bool is_eos(int t) const override { return t == 248046 || t == 248044; }
     int max_window() const override { return TMAX; }
     const std::vector<int>& tokens() const override { return en.hist; }
@@ -3133,6 +3241,11 @@ class Served : public ServeEngine {
             prof = {};
             en.t_prep = en.t_wait = 0;
         }
+        en.set_slot_images(0, pimg);
+        struct Rows {   // the request's rows go when the read ends, however it ends
+            Engine& en;
+            ~Rows() { en.drop_rows(0); }
+        } rows_go{en};
         catch_up(ids[0]);
         const int pos0 = (int) en.hist.size();
         if (pos0 + n > MAXPOS) throw std::runtime_error("q4e serve: past the KV's " + std::to_string(MAXPOS) + " positions");
@@ -3232,7 +3345,7 @@ class Served : public ServeEngine {
         owner[to] = p;
         if (p >= 0) es[p] = to;
         owner[from] = -1;
-        if (from != 0) en.slot_hist(from).clear();
+        if (from != 0) en.slot_hist(from).clear(), en.set_slot_images(from, {});
     }
     void batch_hold() override {
         if (owner.empty() || owner[0] < 0) return;
@@ -3321,6 +3434,12 @@ class Served : public ServeEngine {
             if (pi >= 0 && plen <= en.slot_ctx) en.unpark(pi, k);
             else en.reset_slot(k);
         }
+        en.set_slot_images(k, pimg);
+        struct Rows {
+            Engine& en;
+            int k;
+            ~Rows() { en.drop_rows(k); }
+        } rows_go{en, k};
         kept = (int) en.slot_hist(k).size();
         std::vector<int> lay((size_t) k + 1, 0), nx(TMAX), md(TMAX), pos((size_t) k + 1, 0), mt;
         int first = -1;
@@ -3632,6 +3751,7 @@ int serve_main(int argc, char** argv) {
     MAXPOS = ctx_round(std::getenv("Q4E_CTX") ? std::atol(std::getenv("Q4E_CTX")) : (long) a.max_ctx);   // the K/V for --max-context
     const int slot_ctx = std::getenv("Q4E_SLOT_CTX") ? std::atoi(std::getenv("Q4E_SLOT_CTX")) : 16384;
     if (a.batch > 1) KV_SLOTS = std::min(a.batch, TMAX), KV_SLOT_CTX = slot_ctx;
+    VISION = a.vision;
     Engine en(a.model);
     const bool mtp = a.spec > 0;
     if (mtp) en.load_drafter(a.draft_vocab.empty() ? default_draft_vocab() : a.draft_vocab);

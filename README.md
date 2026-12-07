@@ -308,7 +308,8 @@ the MTP layer before the update ([docs/Q4E.md](docs/Q4E.md#numbers-7-dec-2026-12
   without them; [docs/Q4E.md](docs/Q4E.md#settings) lists them.
 - **Two-socket boards:** `run.sh` starts the server under `numactl --interleave=all` when the machine has more than one NUMA
   node ([why](docs/Q4E.md#two-socket-boards)).
-- **Limits:** no pictures yet (use `strata-split-2` for them); one conversation can be 768k long, the other three 8,192 tokens
+- **Pictures:** read as on `strata-split-2` (the same encoder; [details](docs/Q4E.md#pictures)).
+- **Limits:** one conversation can be 768k long, the other three 8,192 tokens
   each on 16 GB cards (a short prompt that comes while a longer one is writing is read by the windows, which can change its
   first tokens a little); one conversation writes a little slower than on `strata-split-2` right after a long read and at
   30k-137k.
@@ -490,8 +491,8 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
     two fresh answers **171**. `strata-split-2` with its own batching on the same test: 197, 227 and 168, and its fresh
     answers differ from the ones they get alone.
   - Conversations are parked in host memory between turns, so a chat's next turn reads only what is new.
-  - `strata-split-2` stays the engine for one conversation at a time (faster on code edits and long reads, and it reads
-    pictures). [Several conversations at once](#-q4e-one-chat-or-several) · [docs/Q4E.md](docs/Q4E.md).
+  - `strata-split-2` stays the engine for one conversation at a time (faster right after long reads and at 30k-137k). Both
+    read pictures. [Several conversations at once](#-q4e-one-chat-or-several) · [docs/Q4E.md](docs/Q4E.md).
 
 - **5 Dec 2026:** ⚡ **Qwen4-35B-A3B writes 20 % faster and reads 6 % faster, the same answers.** Three changes in its
   build, measured back to back on our two P100 at 125 W a card with the 768k profile, through Strata's server:

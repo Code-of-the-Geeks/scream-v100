@@ -833,10 +833,10 @@ struct Reader {
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
         g_kid = kid;
         for (int t = 0; t < T; ++t) {
-            iq4nl_row(en.tok_data + (size_t) toks[t] * en.tok_embd->row_bytes(), N, h_emb[s] + (size_t) t * N);
+            en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
             en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
             en.hist.push_back(toks[t]);
-            if (mtp) iq4nl_row(en.tok_data + (size_t) toks[t + 1] * en.tok_embd->row_bytes(), N, h_memb[s] + (size_t) t * N);
+            if (mtp) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
         }
         const int nh = T >= 128 ? 2 : 1;   // short chunks in one piece: their exchanges are small, the halves' launches are not
         hlen[0] = nh == 2 ? (T / 2 + 3) / 4 * 4 : T;

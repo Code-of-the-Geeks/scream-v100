@@ -34,7 +34,8 @@
 #                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'MODEL=q35 bash build.sh' first; of the
 #                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md)
 #   --engine E       for --model qwen4_35b: split (default), strata-split-2; q4e: our own engine for several conversations at once
-#                    (run 'bash engine-q4e/build.sh' first; four at a time, no pictures; docs/Q4E.md). The other models: split only
+#                    (run 'bash engine-q4e/build.sh' first; four at a time, pictures as on split; docs/Q4E.md). The other models:
+#                    split only
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -145,7 +146,6 @@ done
 [ "$FAST" = 0 ] || [ "$MODEL" = q4_k_xl ] || die "--fast: only with --model q4_k_xl (the settings were measured on UD-Q4_K_XL only)"
 [ "$FAST" = 0 ] || [ "$PRIOR" = 0 ] || die "--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out"
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
-[ "$ENGINE" = split ] || PICTURES=0   # q4e reads no pictures
 if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"

@@ -10,6 +10,22 @@ namespace q4e {
 
 constexpr int TMAX = 16, KC = 512;
 
+// images (7 Dec): token ids at or above IMAGE_TOK are image cells (Strata's ids: IMAGE_TOK | the picture's hash). With an image in
+// the conversation its rotary positions are a table: int32 [cells][3] (t, h, w), pair p of a rotation takes stream p % 3 (sections
+// 11/11/10 interleaved: llama.cpp's IMROPE); text t = h = w, an image's cell (x, y) t = p, h = p + y, w = p + x, the text after it
+// from p + max(nx, ny). Off (no image, every other slot): a cell's position is the cell, the same values as before the table
+#ifndef Q4E_IMAGE_TOK
+#define Q4E_IMAGE_TOK
+constexpr int IMAGE_TOK = 1 << 30;
+#endif
+struct RotTab {
+    int on;
+    const int* tab;
+};
+__constant__ RotTab c_rot;   // engine slot 0's (the one-conversation graphs); the slots' windows take SPtr::rtab
+__device__ __forceinline__ const int* rot_tab() { return c_rot.on ? c_rot.tab : nullptr; }
+__device__ __forceinline__ int rot_pos(int cell, int pair, const int* rt) { return rt ? rt[(size_t) cell * 3 + pair % 3] : cell; }
+
 // Y[t][r] (+)= scale * W[r] . X[t] for Q8_0 rows (values and scales apart), t < T; a block of 8 warps, RPW rows a warp.
 // VPL values a lane a chunk (16: chunks of 512 columns; 8: K = 256). gs: per-token gate logits (Y += sigmoid(gs[t * gstride]) ...)
 template <int RPW, int VPL, int TT = TMAX>
@@ -1765,6 +1781,7 @@ struct MTab {
 struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
+    const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
 };
 __device__ __forceinline__ int mt_pos(const MTab* mt, int t) {
     const int e = mt->re[t];
@@ -2075,7 +2092,7 @@ inline int sel_deep() {
 // (rms norm with qn, NEOX RoPE on dims 0..63 at the token's position) into iq [t][512]
 // one q head of one token (k_idx_prep's block; row: the token's projection, ld apart)
 __device__ __forceinline__ void idx_prep_head(const float* __restrict__ row, const float* __restrict__ qn, int pos, int h, float base, float eps,
-                                              float* __restrict__ out) {
+                                              float* __restrict__ out, const int* rt) {
     const int i = threadIdx.x;
     const float v = row[h * IDX_D + i];
     const float s = block_sum(v * v);
@@ -2085,7 +2102,7 @@ __device__ __forceinline__ void idx_prep_head(const float* __restrict__ row, con
     float r = tt[i];
     if (i < 64) {
         const int p = i & 31;
-        const float th = (float) pos * powf(base, -(float) (2 * p) / 64.f);
+        const float th = (float) rot_pos(pos, p, rt) * powf(base, -(float) (2 * p) / 64.f);
         float sn, cs;
         sincosf(th, &sn, &cs);
         r = i < 32 ? tt[i] * cs - tt[i + 32] * sn : tt[i - 32] * sn + tt[i] * cs;
@@ -2094,17 +2111,19 @@ __device__ __forceinline__ void idx_prep_head(const float* __restrict__ row, con
 }
 template <bool MS = false>
 __global__ void __launch_bounds__(128) k_idx_prep(const float* __restrict__ iqr, const float* __restrict__ qn, const int* __restrict__ ppos, float base,
-                                                  float eps, float* __restrict__ iq, const int* __restrict__ pT, const MTab* __restrict__ mt = nullptr) {
+                                                  float eps, float* __restrict__ iq, const int* __restrict__ pT, const MTab* __restrict__ mt = nullptr,
+                                                  const SPtr* __restrict__ sp = nullptr) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int pos = MS ? mt_pos(mt, t) : ppos[0] + t;
-    idx_prep_head(iqr + (size_t) t * IDX_H * IDX_D, qn, pos, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D);
+    idx_prep_head(iqr + (size_t) t * IDX_H * IDX_D, qn, pos, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D,
+                  MS ? sp[mt->slot[mt->re[t]]].rtab : rot_tab());
 }
 // ik [t][128]: the indexer's k_raw a token, stored (f16) at Kraw; a token that completes a block (position % 4 == 3) makes its pooled
 // key: ((k0 + k1) + k2) + k3 of the f16 raw keys (the window's own from ik, earlier ones from Kraw), times 1/4, rms norm with kn, RoPE
 // at the block's first position, rounded to f16. Blocks (T) of 128. idx_kp_token: one token's block (ik's rows ld apart)
 __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int ld, const float* __restrict__ kn, int pos0, int t, float base, float eps,
-                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool) {
+                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt) {
     const int pos = pos0 + t, i = threadIdx.x;
     Kraw[(size_t) pos * IDX_D + i] = __float2half_rn(ik[(size_t) t * ld + i]);
     if ((pos & 3) != 3) return;
@@ -2123,7 +2142,7 @@ __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int l
     float r = tt[i];
     if (i < 64) {
         const int p = i & 31;
-        const float th = (float) (4 * b) * powf(base, -(float) (2 * p) / 64.f);
+        const float th = (float) rot_pos(4 * b, p, rt) * powf(base, -(float) (2 * p) / 64.f);
         float sn, cs;
         sincosf(th, &sn, &cs);
         r = i < 32 ? tt[i] * cs - tt[i + 32] * sn : tt[i - 32] * sn + tt[i] * cs;
@@ -2137,14 +2156,17 @@ __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, co
     int t = blockIdx.x;
     if (t >= pT[0]) return;
     int pos0;
+    const int* rt;
     if constexpr (MS) {   // row t of its entry's slot (t from here: its row there)
         const int e = mt->re[t], s = mt->slot[e];
         ik += (size_t) mt->o[e] * IDX_D, t -= mt->o[e], pos0 = mt->pos[e];
         Kraw = sp[s].Kraw, Kpool = sp[s].Kpool;
+        rt = sp[s].rtab;
     } else {
         pos0 = ppos[0];
+        rt = rot_tab();
     }
-    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool);
+    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt);
 }
 // Q4E_OFF=i1 turns it off (7 Dec, I1): the windows' indexer q and keys from one projection (iqk [t][ld]: q 0..511, k 512..639) in one
 // launch: blocks (5, T) of 128, block h < 4 is k_idx_prep's q head h, block 4 k_idx_kp's token (the same code, the same values)
@@ -2154,8 +2176,8 @@ __global__ void __launch_bounds__(128) k_idx_kpq(const float* __restrict__ iqk, 
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int pos0 = ppos[0];
-    if (blockIdx.x < IDX_H) idx_prep_head(iqk + (size_t) t * ld, qn, pos0 + t, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D);
-    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool);
+    if (blockIdx.x < IDX_H) idx_prep_head(iqk + (size_t) t * ld, qn, pos0 + t, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D, rot_tab());
+    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab());
 }
 // a block-wide exclusive scan of a flag (1024 threads): returns the flags before this thread, total: all of them
 __device__ __forceinline__ int scan1024(bool f, int* wsum, int& total) {
@@ -3472,13 +3494,16 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     int pos;
+    const int* rt;
     if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
         if (s != 0) kt = KvTier{};
+        rt = sp[s].rtab;
     } else {
         pos = ppos[0] + t;
+        rt = rot_tab();
     }
     const int i = threadIdx.x;
     const bool isk = blockIdx.x == 8;
@@ -3493,7 +3518,7 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
     float r = tt[i];
     if (i < 64) {
         const int p = i & 31;
-        const float th = (float) pos * powf(base, -(float) (2 * p) / 64.f);
+        const float th = (float) rot_pos(pos, p, rt) * powf(base, -(float) (2 * p) / 64.f);
         float sn, cs;
         sincosf(th, &sn, &cs);
         r = i < 32 ? tt[i] * cs - tt[i + 32] * sn : tt[i - 32] * sn + tt[i] * cs;
