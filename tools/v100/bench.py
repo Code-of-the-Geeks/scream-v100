@@ -119,8 +119,9 @@ try:
         bench('pp_3k', 'The history of the telephone spans more than a century of incremental invention, standardization and regulation. ' * 160, 8)
         bench('pp_3k_b', 'Railway signalling evolved from hand flags to interlocking towers, track circuits and finally radio-based train control. ' * 150, 8)
     if 'tg' in rounds:
-        bench('tg_shallow', 'Write a detailed technical paragraph about how centrifugal water pumps work.', 512)
-        bench('tg_shallow_2', 'Explain step by step how a refrigerator moves heat out of its interior.', 512)
+        n = int(os.environ.get('BENCH_TG_NEW', '512'))
+        bench('tg_shallow', 'Write a detailed technical paragraph about how centrifugal water pumps work.', n)
+        bench('tg_shallow_2', 'Explain step by step how a refrigerator moves heat out of its interior.', n)
     if 'batch' in rounds:
         batch_round(['The capital of France is', 'Write a detailed technical paragraph about how centrifugal water pumps work.'], 128)
         batch_round(['Explain step by step how a refrigerator moves heat out of its interior.', 'The capital of Japan is'], 128)
