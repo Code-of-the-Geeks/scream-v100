@@ -298,3 +298,14 @@ above is block- or warp-uniform), FNX_DFLASH2 (dflash2.cu), FNX_CPU_EXPERTS / FN
 because GCH == 32 (a static_assert would document it, not done: no kernel edits without a failing case); the `FNX_ARCH >= 70`
 blocks (upstream's Volta tensor-core paths) are not compiled here and were not part of this audit's runtime coverage.
 Static reading cannot see a lane-divergent loop trip count hidden in a helper's argument; part B exercises the three paths.
+
+## 14. Task M, part B: the three paths Task L did not run (gates: selftest, smoke, pp_3k + tg, wait stats)
+Tooling: tools/v100/bench.py gained `BENCH_BATCH` (sets `--batch`), `BENCH_ENV=K=V,...` (over the profile's env) and a `batch`
+round (BGEN to slots 0 and 1 together: slot 0 decodes while slot 1 reads, then both share the batched windows; T + DONE + BADM,
+BT, BDONE parsed). Logs: ~/v100-work/logs/taskm/. Same profile as sections 6-7 (65,536 ctx, spec 2, MTP nextn + lookup 15).
+
+- **(2) FNX_DFLASH2: SKIP — not reachable with this model set.** It is a runtime flag (`FNX_DFLASH2=<gguf>`, sfnx.cpp:1158,
+  compiled in: `FNX_Q35=1`, build-v100/dflash2.o) that needs a DFlash 2 drafter GGUF for Qwen4-35B-A3B (`dflash.block_count` 5,
+  `embedding_length` N, ...: dflash2.cu:488). None exists on edouble (searched / and /mnt: only
+  ~/llmstuff/Strata-data/dflash2/qwen3.8-flash-next-dflash2.q4_0.pack, a Strata pack for another model). Its kernels are class (i)
+  in section 13.

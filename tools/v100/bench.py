@@ -14,11 +14,14 @@ tok = Tok(os.environ.get('FNX_VOCAB', '/home/cotg/v100-work/prep/vocab.json'))
 env = dict(os.environ); env.update(prof.get('env', {}))
 for k in ('FNX_SELFTEST', 'FNX_WAIT_STATS'):   # the caller's value wins over the profile's
     if k in os.environ: env[k] = os.environ[k]
+for kv in filter(None, os.environ.get('BENCH_ENV', '').split(',')):   # BENCH_ENV=K=V,K=V: over the profile's env (path tests)
+    k, v = kv.split('=', 1); env[k] = v
 args = list(prof['args'])
 def setarg(flag, val):
     if val is None: return
     i = args.index(flag); args[i + 1] = val
 setarg('--spec', os.environ.get('BENCH_SPEC')); setarg('--max-context', os.environ.get('BENCH_CTX'))
+setarg('--batch', os.environ.get('BENCH_BATCH'))
 if os.environ.get('BENCH_NODRAFT'):   # spec 0: the engine refuses K=0 with a draft layer; no MTP layer, no n-gram lookup drafts
     for flag, n in (('--mtp', 2), ('--draft-vocab', 2), ('--lookup', 2)):
         if flag in args: i = args.index(flag); del args[i:i + n]
@@ -77,6 +80,37 @@ def bench(name, text, max_new, ids=None):
     print(f'  head: {tok.decode(g[:60])[:240]!r}', flush=True)
     return d, tok.decode(g)
 
+def batch_round(prompts, max_new):
+    """--batch >= 2: BGEN slot i for each prompt, sent together; slot 0 decodes while slot 1 reads, then both share the batched
+    windows (src/batch.hpp). Collects each slot's first token (T + DONE), BT tokens and BDONE; prints per slot and the wait stats"""
+    off = os.path.getsize(logpath)
+    toks = {i: [] for i in range(len(prompts))}; first = {}; bdone = {}; cur = None; t0 = time.time()
+    for i, text in enumerate(prompts):
+        p.stdin.write('BGEN %d %d %s\n' % (i, max_new, ','.join(map(str, tok.encode(text)))))
+    p.stdin.flush()
+    while len(bdone) < len(prompts):
+        l = p.stdout.readline()
+        if not l: raise RuntimeError('engine died; see ' + logpath)
+        f = l.split()
+        if not f: continue
+        if f[0] == 'T' and cur is None: cur = [int(f[1])]
+        elif f[0] == 'DONE':   # a slot's read: its first token; the BADM that follows names the slot
+            first['pending'] = (cur or [], f)
+            cur = None
+        elif f[0] == 'BADM':
+            s_ = int(f[1]); ft, d = first.pop('pending', ([], None)); toks[s_] = ft + toks[s_]
+            print(f'  BADM slot {s_} more={f[2]} read: prompt={d[2] if d else "?"} pp_ms={d[3] if d else "?"}', flush=True)
+            if f[2] == '0': bdone[s_] = ['BDONE', f[1], str(len(toks[s_])), 'first-only']
+        elif f[0] == 'BT': toks[int(f[1])].append(int(f[2]))
+        elif f[0] == 'BDONE': bdone[int(f[1])] = f
+        elif f[0] == 'ERR': raise RuntimeError(l.strip())
+        if time.time() - t0 > 600: raise TimeoutError('batch round: no BDONE for every slot in 600 s (slots done: %s)' % sorted(bdone))
+    for i in range(len(prompts)):
+        b = bdone[i]
+        print(f'batch slot {i}: {" ".join(b)} | tokens={len(toks[i])} | head: {tok.decode(toks[i][:60])[:240]!r}', flush=True)
+    for l in waitstats_since(off): print('  ' + l.strip(), flush=True)
+    return {i: tok.decode(toks[i]) for i in toks}
+
 try:
     wait_ready()
     if 'smoke' in rounds:
@@ -87,6 +121,9 @@ try:
     if 'tg' in rounds:
         bench('tg_shallow', 'Write a detailed technical paragraph about how centrifugal water pumps work.', 512)
         bench('tg_shallow_2', 'Explain step by step how a refrigerator moves heat out of its interior.', 512)
+    if 'batch' in rounds:
+        batch_round(['The capital of France is', 'Write a detailed technical paragraph about how centrifugal water pumps work.'], 128)
+        batch_round(['Explain step by step how a refrigerator moves heat out of its interior.', 'The capital of Japan is'], 128)
     if 'depth' in rounds:
         fill = 'One small sentence about rivers, rain and harbors. ' * int(os.environ.get('BENCH_FILL', '8000'))
         ids = tok.encode(fill)
