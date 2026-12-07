@@ -228,9 +228,8 @@ Runtime env that matters: `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1
 the rest is upstream's 2x P100-16 GB profile (`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) plus `FNX_PLE_RAM=1`.
 
 ### Follow-ups
-- Audit the other P100 kernels for the same full-mask-in-divergent-code pattern (compute-sanitizer `--tool synccheck` on a
-  one-card tool such as moe_tile_test); everything this bench touches runs, but paths not exercised here (batched lanes --batch > 1,
-  FNX_DFLASH2, CPU experts) are unverified on sm_70.
+- ~~Audit the other P100 kernels for the full-mask-in-divergent-code pattern~~: done in section 13 (0 new sites); --batch 2 and
+  FNX_CPU_EXPERTS verified on sm_70 in section 14; FNX_DFLASH2 still unverified (no drafter GGUF).
 - Makefile.v100: `kernels_p%.o` should depend on the .cuh headers.
 - A CUDA `FNX_PEER` (NVLink) exchange, if the ~5 % decode headroom is wanted.
 
@@ -344,3 +343,27 @@ BT, BDONE parsed). Logs: ~/v100-work/logs/taskm/. Same profile as sections 6-7 (
     with the CPU path off (`FNX_EXPERT_RAM_GIB=4 FNX_Q6K_Q8=1`, cpux-ctl.*) is off-text too, and *differently* (' <div
     style="text-align:center"><'): the first token comes from the prompt path, which the CPU path does not touch, so this is not
     the CPU path; it is the RAM-expert / Q8 configuration's prompt read, and it is not reproducible between loads. Isolation below.
+  - Isolation (smoke + pp rounds, one load each, logs iso-*):
+    | config | experts in VRAM | pp_3k_b's 8 tokens |
+    |---|---|---|
+    | profile (sections 6-7, --batch 1 and 2) | all | " Railway signalling evolved from hand flags to inter" |
+    | `FNX_EXPERT_RAM_GIB=4` (two loads) | all but 4 GiB | " Railway signalling evolved ..." both times (= baseline) |
+    | `FNX_Q6K_Q8=1` | all | ' <div style="text-align:center"><' |
+    | `FNX_EXPERT_RAM_GIB=4 FNX_Q6K_Q8=1`, CPU off | all but 4 GiB | ' <div style="text-align:center"><' (= Q8 alone) |
+    | + `FNX_CPU_EXPERTS=1` (two loads, one with `FNX_CPU_EXACT=1`) | all but 4 GiB | "2025-01-" both times |
+    => deterministic in every config; the departure from the text is caused by `FNX_Q6K_Q8`'s documented inexact conversion (24
+    down tensors to Q8_0) at a fragile position (the continuation after 150 repeats of one sentence; smoke's "not London" ->
+    "not Lyon" is the same effect). The CPU path's further change is its fp32 rows against the card's fp16 ones: `FNX_CPU_EXACT`
+    cannot apply here ("a layer's expert types have no exact steps on the CPU (... down IQ4_NL, Q5_1 or Q8_0)": layers 0-15 have
+    Q5_K down), and the engine says so. Not a race, not a hang, no V100-specific behaviour; nothing to fix under this task's rules.
+
+### Part B summary
+| path | reachable? | selftest | smoke | pp_3k / tg | wait stats | verdict |
+|---|---|---|---|---|---|---|
+| `--batch 2` | yes | pass x2 | " Paris." | 3,687 / 272.4-189.0; 2 slots together ~245 tok/s, both coherent | 0 >= 1 s, 0 pending | **PASS** |
+| FNX_DFLASH2 | no: needs a Qwen4-35B-A3B DFlash 2 GGUF, none on edouble | — | — | — | — | **SKIP** |
+| FNX_CPU_EXPERTS | only with `FNX_EXPERT_RAM_GIB` > 0 **and** `FNX_Q6K_Q8=1` (no CPU decoder for the loader's `T_Q6_KH`) | pass x2 | " Paris." | 3,051 / 156.9-155.1, thousands of CPU lists, 0 CPU timeouts | 0 >= 1 s, 0 pending | **PASS** (path); pp_3k_b off-text traced to FNX_Q6K_Q8, not the path |
+
+No hang on any path, so no cuda-gdb session and no source fix were needed in Task M. Open items (not V100 bugs): a `T_Q6_KH`
+decoder in cpu_experts.cpp would let FNX_CPU_EXPERTS run this file at its own numerics; FNX_DFLASH2 needs its drafter GGUF
+(engine-inkling2/tools/dflash2_gguf.py makes the inkling2 one; none exists here for Qwen4-35B).
