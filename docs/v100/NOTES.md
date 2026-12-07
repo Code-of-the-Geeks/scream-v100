@@ -309,3 +309,17 @@ BT, BDONE parsed). Logs: ~/v100-work/logs/taskm/. Same profile as sections 6-7 (
   `embedding_length` N, ...: dflash2.cu:488). None exists on edouble (searched / and /mnt: only
   ~/llmstuff/Strata-data/dflash2/qwen3.8-flash-next-dflash2.q4_0.pack, a Strata pack for another model). Its kernels are class (i)
   in section 13.
+- **(1) `--batch 2`: PASS** (log ~/v100-work/logs/taskm/batch2.*). `BENCH_BATCH=2 FNX_SELFTEST=1 BENCH_ROUNDS=smoke,pp,tg,batch`.
+  Selftest passed on both cards; warm-up (prompt path, verify 1..16 rows, and the batched windows) completed; READY in 53 s, 379 MiB
+  free/card (the second lane's state costs ~190 MiB/card against --batch 1's 567).
+  | round | result |
+  |---|---|
+  | smoke (solo GEN) | " Paris. The capital of France is not London. ..." 16 tok @ 183.7 tok/s |
+  | pp_3k / pp_3k_b | 3,687 / 3,063 tok/s (= --batch 1's 3,680 / 3,150) |
+  | tg_shallow / _2 | 272.4 (395, EOS) / 189.0 tok/s (= --batch 1) |
+  | batch A: slot 0 "The capital of France is" + slot 1 pumps, BGEN together | slot 0 128 tok in 1,026 ms (" Paris. ..."), slot 1 128 tok in 1,055 ms (coherent pump text); slot 1's prompt read between slot 0's windows; the two slots then shared windows (61 / 66 rounds, drafts 66/91, 61/95): ~245 tok/s together |
+  | batch B: refrigerator + "The capital of Japan is" | 128 tok in 1,150 ms (coherent) / 113 tok, EOS, " Tokyo, which is located on the island of Honshu. ..." |
+  Wait stats (cuStreamWaitValue32, whole run): 1,188 waits (3 x 396, one set per fresh read of >= 1,100 tokens), **stalls_ge_1s 0,
+  pending 0**, max 78.7 ms; the batched decode windows add none (their exchange is the host-mailbox spin with its own timeouts, and
+  no window error was thrown). Note: the engine prints a request's waitstats line after its DONE, so bench.py shows it under the
+  next request; the figures above are from the log.
