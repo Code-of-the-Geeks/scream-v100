@@ -393,3 +393,55 @@ decoder in cpu_experts.cpp would let FNX_CPU_EXPERTS run this file at its own nu
 | tg, 363 / 512 tok, temperature 0 | 193.2 / 191.6 tok/s |
 | tg, 326 / 512 tok, server's default sampling | 180.2 / 175.5 tok/s |
 | long prompt, 148,274 tok | read 3,914 tok/s, code at the start returned correctly |
+
+## 16. Task O: Qwen4 vision on the edouble brain, :8191 (2026-12-07)
+- **mmproj**: `/mnt/nvme/modelstore/llm/qwen4-35b-a3b-udxl/mmproj-BF16.gguf` from `unsloth/Qwen4-35B-A3B-GGUF` (resolve/main),
+  902,822,144 B, sha256 `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e`.
+- **strata-vision build** (in `~/llmstuff/Strata-scream-v100`, with the patched `tools/vision/gguf_meta.h`: pre-tokenizer
+  "qwen4" -> "qwen35", from `engine-q35/serve_qwen4.py`; also pinned in `patches/serve/strata-v0.2.9-qwen4-serve.diff`):
+  - the tree had no `third_party/llama.cpp`; it is llama.cpp 3cf03257 (setup.py's LLAMA_CPP_COMMIT) exported with
+    `git -C ~/myprojects/project-maya/build/_deps/strata_llamacpp-src archive 3cf03257f219... | tar -x -C third_party/llama.cpp`
+    (clean checkout at that commit; tools/ui dropped, as setup.py does).
+  - `cmake -S tools/vision -B build-vision-cuda12 -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=$PWD/third_party/llama.cpp
+    -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=OFF -DCMAKE_CUDA_ARCHITECTURES=61 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc
+    -DCUDAToolkit_ROOT=/usr/local/cuda-12.9 -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13`
+    then `cmake --build build-vision-cuda12 --target strata-vision -j16` (275 steps, ~2 min). sm_61 only (the P1000); no build-system
+    change needed, CMAKE_CUDA_ARCHITECTURES is a plain option. Binary: `build-vision-cuda12/bin/strata-vision` (48 MB, libcudart /
+    libcublas from /usr/local/cuda-12 -> 12.9). Clean build, no patch-related error.
+  - standalone check on the P1000 (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 ... --gpu --max-tokens 1024`, `ENC img out`):
+    `READY 2048`, `OK 98 14 7 474`, output 'SVE1' records of width 2048 (= what sfnx's GENI reads).
+- **Config** `terminal/scream-v100-brain.json` (text-only copy kept as `scream-v100-brain.json.text-only.bak`): `"--vision"` appended
+  to `args`, plus a top-level section mirroring Gyro-M's:
+  `"vision": {"exe": ".../build-vision-cuda12/bin/strata-vision", "mmproj": ".../mmproj-BF16.gguf", "model": ".../Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+  "gpu": true, "max_tokens": 1024, "cuda_device": 2}`. No `gpu` / `gpu_roles` / `cuda` keys (section 15: `gpu` would add --layer-split).
+- **Why `--vision` is in args by hand**: sfnx (engine/tools/sfnx.cpp) knows `--vision` (it gates GENI: "this engine was started without
+  --vision") and throws on any unknown argument. The server (engine_args, #1322) appends `--vision` itself to a config with a vision
+  section, but then ALSO appends `--vram-reserve-mib 700` for a GPU reader, which sfnx does not know -> the engine would not start.
+  With `--vision` already in args the server adds neither.
+- **Placement**: `cuda_device: 2` -> server.py `vision_env` gives the reader `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2`
+  (the P1000, 82:00.0); the engine keeps its env (0,1). nvidia-smi after load: V100s 15,762 MiB each (15,716 MiB strata-split-2, as
+  before), P1000 1,243 MiB (strata-vision 1,240 MiB). Its stderr goes to the engine log.
+- Repo copy `tools/v100/serve/scream-v100-brain.json` updated to the vision config.
+- **Unit**: unchanged. server.py spawns the reader as its child (`server.py -> strata-vision`, `server.py -> strata-split-2`); no
+  separate vision unit. Health `loaded: true` 69 s after restart.
+
+| check (from edouble, after the restart) | result |
+|---|---|
+| /health | `"images": true`, loaded, max_context 262144 |
+| chat | "The capital of France is **Paris**." finish stop |
+| tg, temperature 0, 512 max | 512 tok 173.0 / 173.2 tok/s (essay prompt, drafts 203/353); 329 tok 189.9; 512 tok 208.5 (code prompt) |
+| tools | get_weather {"city":"Ljubljana","unit":"c"} finish tool_calls; round trip "17°C with light rain", stop |
+| vision E2E | test image -> "text is **ZEBRA 42** ... Left: a **red rectangle**. Right: a **blue circle**." stop, 146 prompt tok, 1.08 s |
+
+- The tg spread is the prompt (draft acceptance), not vision: `--vision` only sets the GENI gate in sfnx, the reader runs on the P1000.
+- Test image: 448x224 white PNG, "ZEBRA 42" in DejaVu Sans Bold 64 px at (30,40), red rectangle (20,150)-(120,210), blue circle
+  (330,145)-(400,215); made with PIL (the serve venv has Pillow 12.3). Request (base64 elided):
+  ```
+  POST http://100.64.0.11:8191/v1/chat/completions
+  {"model":"qwen4-35b-a3b","temperature":0,"max_tokens":300,"reasoning_effort":"none","messages":[{"role":"user","content":[
+    {"type":"text","text":"What text is written in this image, and what shapes and colors do you see below it (left and right)?"},
+    {"type":"image_url","image_url":{"url":"data:image/png;base64,<zebra42.png>"}}]}]}
+  ```
+- Changes in `~/llmstuff/Strata-scream-v100` (not a git repo): `third_party/llama.cpp` (new, export above), `build-vision-cuda12/` (new),
+  `terminal/scream-v100-brain.json` (vision section + `--vision`), `terminal/scream-v100-brain.json.text-only.bak` (rollback copy).
+  Rollback: copy the .bak over the config, `systemctl --user restart scream-v100-brain`.

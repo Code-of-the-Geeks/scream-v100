@@ -29,7 +29,8 @@
   "--conversation-cache-mib",
   "1000",
   "--batch",
-  "1"
+  "1",
+  "--vision"
  ],
  "env": {
   "FNX_ARENA": "1",
@@ -85,5 +86,13 @@
   "FNX_PLE_RAM": "1",
   "FNX_WAIT_STATS": "1",
   "CUDA_MODULE_LOADING": "EAGER"
+ },
+ "vision": {
+  "exe": "/home/cotg/llmstuff/Strata-scream-v100/build-vision-cuda12/bin/strata-vision",
+  "mmproj": "/mnt/nvme/modelstore/llm/qwen4-35b-a3b-udxl/mmproj-BF16.gguf",
+  "model": "/mnt/nvme/modelstore/llm/qwen4-35b-a3b-udxl/Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+  "gpu": true,
+  "max_tokens": 1024,
+  "cuda_device": 2
  }
 }
