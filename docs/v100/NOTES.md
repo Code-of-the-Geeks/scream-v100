@@ -233,3 +233,68 @@ the rest is upstream's 2x P100-16 GB profile (`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB
   FNX_DFLASH2, CPU experts) are unverified on sm_70.
 - Makefile.v100: `kernels_p%.o` should depend on the .cuh headers.
 - A CUDA `FNX_PEER` (NVLink) exchange, if the ~5 % decode headroom is wanted.
+
+## 13. Task M, part A: static audit of every warp primitive in engine/src (the k_hc class)
+Scope: every `__shfl*_sync`, `__ballot_sync`, `__any_sync`, `__match_any_sync`, `__syncwarp`, and every call of the warp-reduce
+helpers built on them (`wsum`/`wmax` kernels.cu:57, `pf_wsum`/`pf_wmax` prefill.cu:64, `d2_wsum`/`d2_wmax` dflash2.cu:32,
+`pa_warp_sum`/`pa_warp_max` p100_attn.cuh:21, `job_store` moe.cuh:637, `selc_scan` qsa.cuh:561, `rr_topk_fast`/`rr_fast_pick`
+moe.cuh:254/300, `cache_plan` moe.cuh:24, `pf_plan` p100_moe_rows.cuh:972, `q8_block`/`h_block` hc.cuh:93/100). 171 primitive
+call sites (excluding the HIP shim in src/hip and the `#define` remaps in kernels.cu/moe_mma.cu, which are `FNX_HIP`-only); no
+inline-PTX `shfl`/`vote`/`bar` anywhere; ggml's vecdotq.cuh (the only ggml header the kernels use for math) has none. Each site
+was read with its enclosing scopes (script: ~/v100-work/audit/scopes.py) and every condition / early return / loop bound between
+the kernel entry and the primitive was classified as lane-dependent or warp-uniform.
+
+Classes: (i) full mask and every lane of the warp reaches the call (conditions above it are warp- or block-uniform; lane-dependent
+work is gated by a `live`-style flag with the shuffle outside it); (ii) the mask names lanes that may not reach it (V100 hang
+risk, the k_hc class); (iii) already live-lane-masked; (n/c) not compiled in this build (`FNX_ARCH=60`).
+
+| file:line | primitive / helper | what keeps it convergent | class | reachable under divergence? |
+|---|---|---|---|---|
+| hc.cuh:250, 270 | `__shfl_xor_sync(lmask)` (k_hc read, inject / lo rows) | Task L fix: `lmask = __ballot_sync(~0, live)` at hc.cuh:226 | **(iii)** | yes, by design (16 of 32 lanes in warp 16) — masked |
+| hc.cuh:226 | `__ballot_sync(~0)` | taken before the `live` branch, block converged | (i) | no |
+| hc.cuh:196 | `wsum` under `if (grp == 0)` | `grp = vb % H_RG` is block-uniform | (i) | no |
+| hc.cuh:209-210, 336-337, 379-380 | `q8_block`/`h_block` -> `wmax` | warp-strided item loops; inject items are warp-uniform (`inj_item`), `active` only gates the store (upstream comment: "every lane runs the same path") | (i) | no |
+| hc.cuh:430, 520 | `__shfl_xor_sync` (k_hc up, DUAL and single) | unconditional; `ulive` clamps the operands (`ulive ? uj : 0`), only the store is gated | (i) | no |
+| hc.cuh:462, 546 | `wmax`/`wsum` | `for (w = warp; ...)`, `if (warp < T)` | (i) | no |
+| kernels.cu:85, 95, 135, 405, 2495 | `block_sum`/`block_max`/quantize `wsum`/`wmax` | whole block, no guard | (i) | no |
+| kernels.cu:225 | mmvq `__shfl_xor_sync` | after the `if (live)` loop; `j >= n` break with `n = jb.n` block-uniform | (i) | no |
+| kernels.cu:268, 311 | gemv `wsum` | `row` per warp/block (`if (row >= rows) return` uniform), `if (warp < WPR)` | (i) | no |
+| kernels.cu:356-357, 1071, 1940-1941 | top-k / argmax butterflies | whole warp (`t >= T` return is per warp) | (i) | no |
+| kernels.cu:477-487 | GDN step `__shfl_xor_sync` | whole block, `for t < T` uniform | (i) | no |
+| kernels.cu:614, 617 | decode attention `wmax`/`wsum` | `hh = warp + k*...; if (hh >= nh) break` per warp | (i) | no |
+| kernels.cu:1846 | k_cvec | `if (add) return` is a kernel argument | (i) | no |
+| kernels.cu:1877, 1918 | q8 K/V append `wmax` | `NKVH*HD` and `HD` multiples of 32: whole warps iterate together | (i) | no |
+| prefill.cu:158, 213, 257 | `pf_wsum` | `if (!w_inj) return` is an argument; loops' trailing lanes finish before the reduce | (i) | no |
+| prefill.cu:306-307 | k_pf_top10 | `t >= C` return per warp | (i) | no |
+| prefill.cu:355 | k_pf_fill `__ballot_sync` | loop over `p0 < P` uniform; `mine` is the ballot's predicate | (i) | no |
+| moe.cuh:24-232 (13 ballots, 11 `__syncwarp`) | `cache_plan` incl. **FNX_CPU_EXPERTS (`cpu == 1`) and FNX_CPU_SHARE (`cpu == 2`) branches** | called by one whole warp only (k_cache_plan `<<<.,32>>>`, k_route `if (warp == 0)`); `cpu`, `n`, `m`, `k`, `miss`, `victim` are warp-uniform (ballot-derived) | (i) | no |
+| moe.cuh:265-326 | `rr_topk_fast`/`rr_fast_pick` | `th`, `n` from shuffles/ballots (uniform); `lam` an argument | (i) | no |
+| moe.cuh:401, 457-485, 502, 525 | router sums / pick loops / FNX_RR_FAST check | `for (t = warp; ...)`; `fok` from a uniform helper; `fp` is the ballot predicate | (i) | no |
+| moe.cuh:573 | dma publish `__syncwarp` | `if (rt.box && warp == 0)` | (i) | no |
+| moe.cuh:644 (`job_store`) | mmvq store reduce | callers (moe.cuh:683, 787, moe_q4k.cuh:108, 125) call it from every thread; `live` gates only the store; `n` block-uniform | (i) | no |
+| moe.cuh:702, 735, 813 | down-input quantize | warp-strided loops, `q >= npairs*nb` return per warp | (i) | no |
+| p100_moe_rows.cuh:345 | k_moe_rows `G` reduce | outside `if (row < N)` | (i) | no |
+| p100_moe_rows.cuh:492-498, 601-602, 752-760 | rows_w / rows_w2 / rows_d | `row` per warp (`row >= N` return per warp), `k >= n` break uniform; `if (k < 4)` only gates the sum | (i) | no |
+| p100_moe_rows.cuh:981-1016 | `pf_plan` (FNX_PREFETCH) | k_pf_plan `<<<.,32>>>`; victim loop warp-uniform | (i) | no |
+| p100_dma.cuh:55, 95, 118 | `__syncwarp` | `<<<., 32>>>` kernels, trailing-lane loops end before it | (i) | no |
+| p100_attn.cuh:22-30, 154-198 | decode attention (FNX_P100_ATTN_DEC) | `va`/`vb` depend on `warp, i` only; `h = warp + ...` loop | (i) | no |
+| attn_prompt.cuh:297-357 | prompt attention (P100 path) | `live = warp * 2 < ATT_QPK` is per warp | (i) | no |
+| attn_prompt.cuh:129-140 | wmma prompt attention | — | n/c (`FNX_ARCH >= 70`) | — |
+| gdn_core.cuh:110-111, 187-190, 213 | GDN decode | whole block / `for (t = warp...)` / `if (!last) return` block-uniform | (i) | no |
+| gdn_prompt.cuh:32, 116, 132, 140, 441 | GDN prompt | `h` = blockIdx; whole-block loops | (i) | no |
+| gdn_prompt.cuh:256 | `__syncwarp` under `if (tid < GCH)` | GCH == 32 in all three configs (gdn_prompt.cuh:169/175/178): exactly warp 0 | (i) — would become (ii) if GCH < 32 | no |
+| dense.cuh:201, 245, 334 | q8s / shexp / h8 reduces | after the column loops; `row0 + r < rows` gates only the store | (i) | no |
+| qsa.cuh:41, 389-399, 451-455, 566-579, 606-610, 715-804 | QSA scorer / select (long context) | `tid < 32` = warp 0; `w0, w1` per warp; `nv`, `nc`, `todo`, `shift` uniform | (i) | no |
+| qsa.cuh:389, 399 (tc scorer), 432/434 `__match_any_sync` | — | — | n/c (`FNX_ARCH >= 70`) | — |
+| topk.cuh:120 | sampler wide pass ballot | `taken` block-uniform (summed from shared) | (i) | no |
+| topk.cuh:60/62 `__match_any_sync` | — | — | n/c (`FNX_ARCH >= 70`) | — |
+| dflash2.cu:74, 113, 135, 195-197, 366-367 | **FNX_DFLASH2** kernels | blockDim 256 / D2HD = 128; `qi = w*4 + qq` per warp | (i) | no |
+| selftest.cu | wmma only | — | (i) | no |
+
+**Verdict: 0 new class-(ii) sites.** The only divergent full-mask shuffle in the tree was k_hc's (fixed in Task L). Everything in the
+paths Task L did not exercise — the batched lanes (`--batch` > 1 runs the same kernels with T rows a lane; every T-dependent bound
+above is block- or warp-uniform), FNX_DFLASH2 (dflash2.cu), FNX_CPU_EXPERTS / FNX_CPU_SHARE (`cache_plan` `cpu == 1/2`, the
+`rt.cpu_dev` publish) — is class (i). No source change from part A. Two observations, no change: gdn_prompt.cuh:256 is safe only
+because GCH == 32 (a static_assert would document it, not done: no kernel edits without a failing case); the `FNX_ARCH >= 70`
+blocks (upstream's Volta tensor-core paths) are not compiled here and were not part of this audit's runtime coverage.
+Static reading cannot see a lane-divergent loop trip count hidden in a helper's argument; part B exercises the three paths.
