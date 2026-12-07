@@ -205,6 +205,12 @@ inline cudaStream_t g_mark_st = nullptr;
 inline void amark(const Bufs& b, const char* name) {
     if (g_mark && b.st == g_mark_st) g_mark(name);
 }
+// k_pf_sgemm over F32 or BF16 rows (I1, 7 Dec: the indexer's and PLE's BF16 weights are no longer kept as F32 too)
+inline void sgemm(const Mat& m, int M, int K, const float* X, int ldx, int T, float* Y, int ldy, cudaStream_t st) {
+    const dim3 g(cdiv(M, 64), cdiv(T, 64));
+    if (m.type == T_BF16) k_pf_sgemm<uint16_t><<<g, 256, 0, st>>>((const uint16_t*) m.d, M, K, X, ldx, T, Y, ldy);
+    else k_pf_sgemm<<<g, 256, 0, st>>>((const float*) m.d, M, K, X, ldx, T, Y, ldy);
+}
 
 // ---------------------------------------------------------------- a layer over a half chunk on one card
 struct Chunk {
@@ -222,8 +228,8 @@ struct Chunk {
     static void ple(Bufs& b, const Layer& L, int T) {
         for (int s0 = 0; s0 < T; s0 += Bufs::PS) {
             const int n = std::min(Bufs::PS, T - s0);
-            k_pf_sgemm<<<dim3(D / 64, cdiv(n, 64)), 256, 0, b.st>>>((const float*) L.ple_key_f.d, D, N, b.pemb + (size_t) s0 * N, N, n, b.pk, D);
-            k_pf_sgemm<<<dim3(N / 64, cdiv(n, 64)), 256, 0, b.st>>>((const float*) L.ple_value_f.d, N, N, b.pemb + (size_t) s0 * N, N, n, b.pv, N);
+            sgemm(L.ple_key_f.d ? L.ple_key_f : L.ple_key, D, N, b.pemb + (size_t) s0 * N, N, n, b.pk, D, b.st);
+            sgemm(L.ple_value_f.d ? L.ple_value_f : L.ple_value, N, N, b.pemb + (size_t) s0 * N, N, n, b.pv, N, b.st);
             k_w_rms<<<dim3(HC, n), 256, 0, b.st>>>(b.pk, L.ple_nk, b.pkn, EPS, b.dT);
             k_w_rms<<<dim3(HC, n), 256, 0, b.st>>>(b.res + (size_t) s0 * D, L.ple_nq, b.pqn, EPS, b.dT);
             k_w_ple_gate<<<dim3(HC, n), 256, 0, b.st>>>(b.pkn, b.pqn, b.pv, b.pg, b.dT);
@@ -252,7 +258,7 @@ struct Chunk {
     }
     // QSA's keys for every token (k_idx_kp: raw f16 keys, a completed block's pooled key) from mixed (f32), at *ppos
     static void idx_keys(Bufs& b, const Layer& L, int T, const int* ppos) {
-        k_pf_sgemm<<<dim3(cdiv(IDX_D, 64), cdiv(T, 64)), 256, 0, b.st>>>((const float*) L.idx_k.d, IDX_D, N, b.mixed, N, T, b.ik, IDX_D);
+        sgemm(L.idx_k, IDX_D, N, b.mixed, N, T, b.ik, IDX_D, b.st);
         k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT);
     }
     // the tokens before QSA_LONG: causal over the cache and the chunk (k_pf_attn); from QSA_LONG on: the indexer's q, the block
@@ -269,8 +275,7 @@ struct Chunk {
         amark(b, "attn: qkv, keys");
         if (td < T && select) {
             const int Tq = T - td, r0 = pos0 + td;
-            k_pf_sgemm<<<dim3(cdiv(IDX_H * IDX_D, 64), cdiv(Tq, 64)), 256, 0, b.st>>>((const float*) L.idx_q.d, IDX_H * IDX_D, N, b.mixed + (size_t) td * N, N,
-                                                                                        Tq, b.iqr, IDX_H * IDX_D);
+            sgemm(L.idx_q, IDX_H * IDX_D, N, b.mixed + (size_t) td * N, N, Tq, b.iqr, IDX_H * IDX_D, b.st);
             k_idx_prep<<<dim3(IDX_H, Tq), IDX_D, 0, b.st>>>(b.iqr, L.idx_qn, b.dposq, ROPE_BASE, EPS, b.iq, b.dTq);
             // the block scores and the selection in parts: rows as long as the half's last token sees (not MAXPOS / 4), as many tokens
             // a part as the buffer holds (5 Dec: at MAXPOS 768k a 30k read went in parts of 64), at most SELQ where k_sel_* select

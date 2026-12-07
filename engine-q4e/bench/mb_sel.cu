@@ -1,5 +1,5 @@
 // mb_sel.cu: q4e's microbenchmark of QSA's selection in a window (7 Dec 2026), on card 0, 200 launches in a CUDA graph: the
-// one-block k_idx_sel (the reference) and k_idx_selr, and the deep paths k_sel_bound + k_sel_fin and k_sel_hist + k_sel_cand +
+// one-block k_idx_sel (the reference), k_idx_selr and k_idx_selq (16, 32, 48 blocks a thread), and the deep paths k_sel_bound + k_sel_fin and k_sel_hist + k_sel_cand +
 // k_sel_fin, each with k_sel_fin's sort (as by default) and its bitmap (BM, Q4E_ON=selfast). At 36k, 137k and 529k positions,
 // T = 1, 2, 4, over the scores of random keys (k_idx_score_p, which also writes the group maxima) and of keys in {-1, 0, 1}
 // (many equal scores: the ties' rule). Checks that every path writes the reference's lists.
@@ -97,6 +97,9 @@ int main() {
                 idx_score_p(T, dist ? iq3 : iq, dist ? kp3 : kp, ppos, sc, SCS, sb.gm, MAXP / 256, st);
                 auto ref = [&](int i) { k_idx_sel<<<T, 1024, 0, st>>>(sc, SCS, ppos, pl[i], pln[i], pT, 0, 0); };
                 auto selr = [&](int i) { k_idx_selr<32><<<T, 1024, 0, st>>>(sc, SCS, ppos, pl[i], pln[i], pT, 0, 0); };
+                auto selq16 = [&](int i) { k_idx_selq<16><<<T, 1024, 0, st>>>(sc, SCS, ppos, pl[i], pln[i], pT, 0, 0); };
+                auto selq32 = [&](int i) { k_idx_selq<32><<<T, 1024, 0, st>>>(sc, SCS, ppos, pl[i], pln[i], pT, 0, 0); };
+                auto selq48 = [&](int i) { k_idx_selq<48><<<T, 1024, 0, st>>>(sc, SCS, ppos, pl[i], pln[i], pT, 0, 0); };
                 auto bnd = [&](int i, bool bmo) {
                     k_sel_bound<<<T, 1024, 0, st>>>(sc, SCS, sb.gm, GMS, ppos, pT, sb);
                     if (bmo) k_sel_fin<true><<<T, 1024, 0, st>>>(sc, SCS, ppos, pl[i], pln[i], pT, sb);
@@ -124,6 +127,10 @@ int main() {
                                      {"bound + fin BM", [&](int i) { bnd(i, true); }},
                                      {"hist + cand + fin", [&](int i) { hst(i, false); }},
                                      {"hist + cand + fin BM", [&](int i) { hst(i, true); }}};
+                const int nvx = (r0 + T) / 4;
+                if (nvx <= 1024 * 48) ps.insert(ps.begin() + 1, P{"k_idx_selq<48>", selq48});
+                if (sr) ps.insert(ps.begin() + 1, P{"k_idx_selq<32>", selq32});
+                if (nvx <= 1024 * 16) ps.insert(ps.begin() + 1, P{"k_idx_selq<16>", selq16});
                 if (sr) ps.insert(ps.begin() + 1, P{"k_idx_selr<32>", selr});
                 std::printf("%s pos %6d T %d:", dist ? "ties" : "rand", r0, T);
                 for (auto& p : ps) {

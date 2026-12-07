@@ -24,7 +24,10 @@ All of them keep the bits: the same kernels' values, lists and sums in another o
 - `Q4E_SELR=1`: the one-block selection reads a token's scores once (`k_idx_selr`: thread i keeps the bits of a run of blocks, up
   to 16 or 32 a thread, the four radix passes count from registers, two scans make the lists) instead of once a pass and again
   for the lists (`k_idx_sel`). Tokens of up to `SELR_MAX` = 32,768 blocks before the deep line; past it `k_idx_sel` as before.
-  The reader's one-block selection takes the same switch.
+  The reader's one-block selection takes the same switch. `Q4E_SELR=2` (7 Dec, the release profile): `k_idx_selq`, the same runs
+  with three radix passes of 12, 12 and 8 bits into one histogram (thread x counts 4 bins from the top, one scan finds the
+  threshold's bin) instead of four 8-bit passes into a histogram a warp: 40 → 23 µs a layer at 36k (`bench/mb_sel.cu`, the same
+  lists); up to 16,384 blocks with 16 a thread, to 32,768 with 32.
 - `Q4E_SEL_DEEP=n`: the line (visible blocks) from which a window's token selects with `k_sel_*` (default 16,384; 2,048 at
   least). The lists are the same wherever the line is. For finding the cheaper side at each depth: e.g. 4096, 8192, 32768, 65536.
 - `Q4E_IDX_GRID=n`: `k_idx_score_w` over a grid of n blocks instead of `MAXPOS / 256` (3,072 at 768k), each block taking tiles

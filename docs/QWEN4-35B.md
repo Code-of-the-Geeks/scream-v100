@@ -39,6 +39,11 @@ the test set of our Flash-Next builds, through the OpenAI API with the profile `
 set (`FNX_ROWS_W`); the code edits' answers are byte for byte those of 4 Dec. On 4 Dec's engine, at 185 W a card, the read
 took 1,767 tok/s.
 
+**Qwen's MTP update of 7 Dec** (Unsloth's revision `400b9113`, which `setup.sh` downloads since that day; only the draft
+layer's bytes changed, so the answers are the same; a first shard of the release before it is updated in place, 594 MB):
+fresh writing **151.5**, edits 272.0 / 281.2, the 36k read 1,718 and the answer after it 133.0 (7 Dec, 125 W, one run,
+under `numactl --interleave=all`). [docs/Q4E.md](Q4E.md#the-mtp-update-of-7-dec) has the details.
+
 The other profile we measured (64k, nothing borrowed from the experts) wrote fresh answers at 122.4 and edits at
 231 / 242. For scale, on the same test set Inkling 2 Mini (`ink2`, 256k) does 81.4 / 170.6 / 167.6 and reads 37.6k tokens of
 its own tokenizer at 796.

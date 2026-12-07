@@ -485,17 +485,26 @@ struct MoeDown {
 
 // ---------------------------------------------------------------- f32 products (the router, PLE's matrices)
 // Y[t][r] = W[r] . X[t], W f32 [M][K], X [T][ldx]: tiles of 64 rows x 64 tokens, 16 columns a step, 4 x 4 a lane
-__global__ void __launch_bounds__(256) k_pf_sgemm(const float* __restrict__ W, int M, int K, const float* __restrict__ X, int ldx, int T,
+// TW uint16_t (7 Dec, I1): BF16 rows, each value made f32 as it is loaded (the high half of its f32: the same values and sums)
+template <class TW = float>
+__global__ void __launch_bounds__(256) k_pf_sgemm(const TW* __restrict__ W, int M, int K, const float* __restrict__ X, int ldx, int T,
                                                   float* __restrict__ Y, int ldy) {
     __shared__ float ws[16][64 + 4], xs[16][64 + 4];
     const int r0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x;
     const int tr = tid & 15, tt = tid >> 4;
     const int lrow = tid >> 2, lc = 4 * (tid & 3);
-    const float* wp = W + (size_t) min(r0 + lrow, M - 1) * K + lc;
+    const TW* wp = W + (size_t) min(r0 + lrow, M - 1) * K + lc;
     const float* xp = X + (size_t) min(t0 + lrow, T - 1) * ldx + lc;
     float acc[4][4] = {};
     for (int k0 = 0; k0 < K; k0 += 16) {
-        const float4 wv = __ldg((const float4*) (wp + k0)), xv = __ldg((const float4*) (xp + k0));
+        float4 wv;
+        if constexpr (sizeof(TW) == 2) {
+            const uint2 b = __ldg((const uint2*) (wp + k0));
+            wv = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xFFFF0000u), __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xFFFF0000u));
+        } else {
+            wv = __ldg((const float4*) (wp + k0));
+        }
+        const float4 xv = __ldg((const float4*) (xp + k0));
         __syncthreads();
         ws[lc][lrow] = wv.x, ws[lc + 1][lrow] = wv.y, ws[lc + 2][lrow] = wv.z, ws[lc + 3][lrow] = wv.w;
         xs[lc][lrow] = xv.x, xs[lc + 1][lrow] = xv.y, xs[lc + 2][lrow] = xv.z, xs[lc + 3][lrow] = xv.w;

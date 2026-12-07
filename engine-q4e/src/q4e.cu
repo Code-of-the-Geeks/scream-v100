@@ -282,11 +282,12 @@ struct Layer {
     // QSA's indexer: q 512 and k 128 rows (BF16 as F32), its norms; the raw keys a position (mapped host memory) and the pooled keys
     // a block
     Mat idx_q, idx_k;
+    Mat idx_qk;   // I1 (7 Dec): BF16 weights kept as one matrix, q's 512 rows then k's 128 (idx_q and idx_k are views of it; F32 if not BF16)
     float *idx_qn = nullptr, *idx_kn = nullptr;
     __half *Kraw = nullptr, *Kpool = nullptr;
     // PLE
     bool ple = false;
-    Mat ple_key, ple_value, ple_key_f, ple_value_f;   // _f: the BF16 weights as F32 (exact), for the window kernels
+    Mat ple_key, ple_value, ple_key_f, ple_value_f;   // _f: F32 copies, only of weights that are not BF16 (I1)
     float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr, *ple_hist = nullptr;
     // MoE
     Mat router, sh_gate_inp, sh_gate, sh_up, sh_down, sh_gu;   // sh_gu: gate rows then up rows (the window's one matmul)
@@ -386,6 +387,7 @@ struct Card {
     float* w_apart = nullptr;  // k_w_attn3's blocks' parts [t][block][head][m, l, 256]
     SelBuf selb;               // QSA's selection over many blocks (k_sel_*)
     float *w_iqk = nullptr, *w_ik = nullptr, *w_iq = nullptr, *w_isc = nullptr;   // QSA: the indexer's q, k a token, q roped, the blocks' scores
+    float* w_iqkk = nullptr;   // I1: the indexer's q | k a token [t][640] from one projection
     int *w_pl = nullptr, *w_pln = nullptr;                       // QSA: a token's positions, their count (0: dense)
     int* w_rl = nullptr;                                         // Q4E_ON=kvrows: the lists' rows as k_kv_fill resolved them
     unsigned* d_hcnt = nullptr;
@@ -542,8 +544,22 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
                 m.d = (uint8_t*) upload_f(f);
                 return m;
             };
-            L.idx_q = f32mat(f32_of(g.t(blk(il, "indexer.q_proj.weight"))));
-            L.idx_k = f32mat(f32_of(g.t(blk(il, "indexer.k_proj.weight"))));
+            const GTensor& tq = g.t(blk(il, "indexer.q_proj.weight"));
+            const GTensor& tk = g.t(blk(il, "indexer.k_proj.weight"));
+            if ((int) tq.type == T_BF16 && (int) tk.type == T_BF16 && tq.ne[0] == N && tk.ne[0] == N) {
+                std::vector<uint8_t> b = take_rows(tq, {{0, (int) tq.ne[1]}});
+                const std::vector<uint8_t> bk = take_rows(tk, {{0, (int) tk.ne[1]}});
+                b.insert(b.end(), bk.begin(), bk.end());
+                L.idx_qk = mat(tq, b, N);
+                L.idx_q = L.idx_qk;
+                L.idx_q.nrows = (int) tq.ne[1];
+                L.idx_k = L.idx_qk;
+                L.idx_k.d += (size_t) tq.ne[1] * L.idx_qk.rb;
+                L.idx_k.nrows = (int) tk.ne[1];
+            } else {
+                L.idx_q = f32mat(f32_of(tq));
+                L.idx_k = f32mat(f32_of(tk));
+            }
             L.idx_qn = upload_f(f32_of(g.t(blk(il, "indexer.q_norm.weight"))));
             L.idx_kn = upload_f(f32_of(g.t(blk(il, "indexer.k_norm.weight"))));
         }
@@ -551,8 +567,10 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
     if (g.find(blk(il, "ple_key.weight"))) {
         L.ple = true;
         L.ple_key = mat_all(g.t(blk(il, "ple_key.weight")));
+        // F32 copies only for weights that are not BF16 (I1, 7 Dec: the reader reads BF16 rows too; 80 MB a card more for the K/V)
         for (int which = 0; which < 2; ++which) {
             const GTensor& t = g.t(blk(il, which ? "ple_value.weight" : "ple_key.weight"));
+            if ((int) t.type == T_BF16) continue;
             const std::vector<float> f = f32_of(t);
             Mat& m = which ? L.ple_value_f : L.ple_key_f;
             m.type = T_F32;
@@ -679,6 +697,7 @@ void load_card(Card& k, const GgufMin& g) {
     k.w_iqk = dalloc((size_t) TMAX * IDX_H * IDX_D);
     k.w_ik = dalloc((size_t) TMAX * IDX_D);
     k.w_iq = dalloc((size_t) TMAX * IDX_H * IDX_D);
+    k.w_iqkk = dalloc((size_t) TMAX * (IDX_H * IDX_D + IDX_D));
     k.w_isc = dalloc((size_t) TMAX * (MAXPOS / 4));
     k.selb.h = (int*) dalloc((size_t) TMAX * SEL_BINS);
     k.selb.cnt = (int*) dalloc((size_t) TMAX * 4);
@@ -1512,15 +1531,21 @@ struct Engine {
             k_bf32<1><<<(m.nrows + 7) / 8, 256, 0, kc.st>>>((const float*) m.d, m.ncols, X, ldx, Y, ldy, m.nrows, kc.d_T);
         }
     }
+    // the indexer's projections: BF16 rows by bbf16, F32 rows by bf32 (I1: the same values and sums)
+    static void ibf(const Card& kc, const Mat& m, const float* X, int ldx, float* Y, int ldy) {
+        if (m.type == T_BF16) bbf16(kc, m, X, ldx, Y, ldy);
+        else bf32(kc, m, X, ldx, Y, ldy);
+    }
     // bf32's products for a BF16 matrix (k_bbf16: the same values and sums, half the bytes)
     static void bbf16(const Card& kc, const Mat& m, const float* X, int ldx, float* Y, int ldy) {
         if (m.type != T_BF16 || m.ncols % KC) throw std::runtime_error("q4e: a BF16 window matrix");
         const uint16_t* W = (const uint16_t*) m.d;
-        if (s_T) {
+        if (s_T) {   // (on the indexer's streams when they are on: I1)
+            cudaStream_t st = s_side3 ? kc.st3 : s_side ? kc.st2 : kc.st;
             with_T([&](auto tt) {
                 constexpr int T = decltype(tt)::value;
-                if (m.nrows >= 2048) k_bbf16<4, T><<<(m.nrows + 31) / 32, 256, 0, kc.st>>>(W, m.ncols, X, ldx, Y, ldy, m.nrows, kc.d_T);
-                else k_bbf16<1, T><<<(m.nrows + 7) / 8, 256, 0, kc.st>>>(W, m.ncols, X, ldx, Y, ldy, m.nrows, kc.d_T);
+                if (m.nrows >= 2048) k_bbf16<4, T><<<(m.nrows + 31) / 32, 256, 0, st>>>(W, m.ncols, X, ldx, Y, ldy, m.nrows, kc.d_T);
+                else k_bbf16<1, T><<<(m.nrows + 7) / 8, 256, 0, st>>>(W, m.ncols, X, ldx, Y, ldy, m.nrows, kc.d_T);
             });
         } else if (m.nrows >= 2048) {
             k_bbf16<4><<<(m.nrows + 31) / 32, 256, 0, kc.st>>>(W, m.ncols, X, ldx, Y, ldy, m.nrows, kc.d_T);
@@ -1828,7 +1853,7 @@ struct Engine {
         if ((p - 1) % 2 == 0) {
             if (L.ple) {
                 // the BF16 rows read as they are (5 Dec; the same bits; Q4E_OFF=pbf: the F32 copies)
-                if (L.ple_key.type == T_BF16 && L.ple_value.type == T_BF16 && !off("pbf")) {
+                if (L.ple_key.type == T_BF16 && L.ple_value.type == T_BF16 && (!off("pbf") || !L.ple_key_f.d)) {
                     bbf16(kc, L.ple_key, kc.w_ple, N, kc.w_pk, D);
                     bbf16(kc, L.ple_value, kc.w_ple, N, kc.w_pv, N);
                 } else {
@@ -1894,7 +1919,11 @@ struct Engine {
                 const bool iside = qsa && !skip("attn") && s_T && !s_multi && !off("idxside");
                 // Q4E_ON=idxpar (off by default): in the long graphs the keys (their projection and k_idx_kp) on the third stream beside
                 // the q's projection and k_idx_prep on the second, joined before the scores (the same kernels and values)
-                const bool ipar = iside && s_long && on("idxpar");
+                // I1 (7 Dec; Q4E_OFF=i1: as before): in the long graphs of one conversation the indexer's q and keys from one BF16
+                // projection (k_bbf16 over idx_qk's 640 rows) and their norms and RoPE in one launch (k_idx_kpq): two launches instead
+                // of four on the indexer's chain, half the bytes (the same values)
+                const bool fuse = qsa && s_long && !s_multi && L.idx_qk.d && !off("i1") && !skip("attn");
+                const bool ipar = iside && s_long && on("idxpar") && !fuse;
                 // Q4E_PROF=2: the indexer's steps where it runs in line
                 auto imark = [&](const char* n) { if (!iside) fmark(kc, n); };
                 if (qsa && !skip("attn")) {
@@ -1908,10 +1937,18 @@ struct Engine {
                         CK(cudaStreamWaitEvent(kc.st3, kc.evf3, 0));
                         s_side3 = true;
                     }
-                    bf32(kc, L.idx_k, kc.w_mixed, N, kc.w_ik, IDX_D);
-                    imark("i:kproj");
+                    if (fuse) {
+                        ibf(kc, L.idx_qk, kc.w_mixed, N, kc.w_iqkk, IDX_H * IDX_D + IDX_D);
+                        imark("i:kproj");
+                        k_idx_kpq<<<dim3(IDX_H + 1, s_T ? s_T : TMAX), IDX_D, 0, ist>>>(kc.w_iqkk, IDX_H * IDX_D + IDX_D, L.idx_qn, L.idx_kn, kc.d_pos,
+                                                                                        ROPE_BASE, EPS, kc.w_iq, L.Kraw, L.Kpool, kc.d_T);
+                        imark("i:kp");
+                    } else {
+                        ibf(kc, L.idx_k, kc.w_mixed, N, kc.w_ik, IDX_D);
+                        imark("i:kproj");
+                    }
                     if (s_multi) {   // each row's keys, q and selection at its slot's position (the scores of a slot's rows from one read of its keys)
-                        bf32(kc, L.idx_q, kc.w_mixed, N, kc.w_iqk, IDX_H * IDX_D);
+                        ibf(kc, L.idx_q, kc.w_mixed, N, kc.w_iqk, IDX_H * IDX_D);
                         const MTab* mt = mtab(kc);
                         const SPtr* sp = kc.d_sp + (size_t) (Lover ? NL : il) * kc.nsl;
                         k_idx_kp<true><<<s_T, IDX_D, 0, kc.st>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, nullptr, nullptr, kc.d_T, mt, sp);
@@ -1920,17 +1957,21 @@ struct Engine {
                                                                                                                   MAXPOS / 4, kc.d_T, nullptr, mt, sp);
                         k_idx_sel<true><<<s_T, 1024, 0, kc.st>>>(kc.w_isc, MAXPOS / 4, kc.d_pos, kc.w_pl, kc.w_pln, kc.d_T, 0, 0, mt);
                     } else {
-                        k_idx_kp<<<s_T ? s_T : TMAX, IDX_D, 0, ipar ? kc.st3 : ist>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, L.Kraw, L.Kpool, kc.d_T);
-                        imark("i:kp");
+                        if (!fuse) {
+                            k_idx_kp<<<s_T ? s_T : TMAX, IDX_D, 0, ipar ? kc.st3 : ist>>>(kc.w_ik, L.idx_kn, kc.d_pos, ROPE_BASE, EPS, L.Kraw, L.Kpool, kc.d_T);
+                            imark("i:kp");
+                        }
                         if (ipar) {
                             s_side3 = false;
                             CK(cudaEventRecord(kc.evj5, kc.st3));
                         }
                         if (s_long) {
-                            bf32(kc, L.idx_q, kc.w_mixed, N, kc.w_iqk, IDX_H * IDX_D);
-                            imark("i:qproj");
-                            k_idx_prep<<<dim3(IDX_H, s_T ? s_T : TMAX), IDX_D, 0, ist>>>(kc.w_iqk, L.idx_qn, kc.d_pos, ROPE_BASE, EPS, kc.w_iq, kc.d_T);
-                            imark("i:prep");
+                            if (!fuse) {
+                                ibf(kc, L.idx_q, kc.w_mixed, N, kc.w_iqk, IDX_H * IDX_D);
+                                imark("i:qproj");
+                                k_idx_prep<<<dim3(IDX_H, s_T ? s_T : TMAX), IDX_D, 0, ist>>>(kc.w_iqk, L.idx_qn, kc.d_pos, ROPE_BASE, EPS, kc.w_iq, kc.d_T);
+                                imark("i:prep");
+                            }
                             if (ipar) CK(cudaStreamWaitEvent(kc.st2, kc.evj5, 0));   // the scores read this window's keys
                             // the keys read once a window (k_idx_score_w, the same scores; Q4E_OFF=idxw: once a token).
                             // Q4E_IDX_GRID=n (off by default): over a grid of n blocks instead of MAXPOS / 256, of which all past the
@@ -2028,8 +2069,12 @@ struct Engine {
                     w_attn3(dim3(ATT_G, s_T ? s_T : TMAX), kc.st, kc.w_qkv, L.Kc, L.Vc, kc.d_pos, sel ? kc.w_pl : nullptr,
                                                                                 sel ? kc.w_pln : nullptr, QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, akt);
                     fmark(kc, "a:attn");
-                    k_w_attn3c<<<dim3(8, s_T ? s_T : TMAX), 256, 0, kc.st>>>(kc.w_apart, ATT_G, kc.d_pos, sel ? kc.w_pl : nullptr,
-                                                                             sel ? kc.w_pln : nullptr, kc.w_qkv, kc.w_att, kc.d_T);
+                    if (off("a3cs"))
+                        k_w_attn3c<false, false><<<dim3(8, s_T ? s_T : TMAX), 256, 0, kc.st>>>(kc.w_apart, ATT_G, kc.d_pos, sel ? kc.w_pl : nullptr,
+                                                                                            sel ? kc.w_pln : nullptr, kc.w_qkv, kc.w_att, kc.d_T);
+                    else
+                        k_w_attn3c<<<dim3(8, s_T ? s_T : TMAX), 256, 0, kc.st>>>(kc.w_apart, ATT_G, kc.d_pos, sel ? kc.w_pl : nullptr,
+                                                                                 sel ? kc.w_pln : nullptr, kc.w_qkv, kc.w_att, kc.d_T);
                     if (!kv_first()) fill();
                     fmark(kc, "a:c");
                 } else if (!skip("attn")) {
