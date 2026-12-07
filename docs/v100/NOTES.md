@@ -323,3 +323,24 @@ BT, BDONE parsed). Logs: ~/v100-work/logs/taskm/. Same profile as sections 6-7 (
   pending 0**, max 78.7 ms; the batched decode windows add none (their exchange is the host-mailbox spin with its own timeouts, and
   no window error was thrown). Note: the engine prints a request's waitstats line after its DONE, so bench.py shows it under the
   next request; the figures above are from the log.
+- **(3) FNX_CPU_EXPERTS=1: path PASS (no hang, CPU lists computed, coherent decode), with one finding about the RAM-expert
+  config** (logs ~/v100-work/logs/taskm/cpux*.{out,engine.log}).
+  - Reachability: the CPU path only runs for experts that are *not* in VRAM, so it needs `FNX_EXPERT_RAM_GIB` > 0 (the profile's
+    0 keeps all 10,240 in VRAM: "every routed expert is in VRAM"). With `FNX_EXPERT_RAM_GIB=4` alone it **refuses**: "a layer's
+    experts are of a type the CPU path has no decoder for" — the file's types are Q4_K / Q5_K gate|up and Q5_K / Q6_K down (read
+    with ~/v100-work/audit/ggtypes.py), but the loader repacks the 24 Q6_K down tensors (layers 16-39) into `T_Q6_KH` half blocks
+    for the P100 kernels (gguf.cpp:189), and cpu_experts.cpp `row_bytes` has no `T_Q6_KH`. Upstream's documented switch
+    `FNX_Q6K_Q8=1` loads those 24 as Q8_0 instead ("not exact": up to half a Q8_0 step per value), which the CPU decodes. So the
+    path is reachable with this file only as `FNX_CPU_EXPERTS=1 FNX_EXPERT_RAM_GIB=4 FNX_Q6K_Q8=1` (a path test, not the
+    bit-exact Task L numerics).
+  - Run: selftest passed both cards; 1,873 of 10,240 experts (4.0 GiB) in RAM (host copies NUMA-bound, 10 GiB a node); "card N
+    (NUMA node N): the window's experts that are not in VRAM computed on 12 CPU threads of its socket, AVX2". READY 143 s,
+    1,577 MiB free/card. Per request the CPU computed 91-3,649 lists a card (1.4-1.8 experts, 1.7-4 rows a list, 89-188 us a list,
+    worst 775 us); **0 "waited 3 s for the CPU's rows and went on without them"**, no window error.
+  - smoke " Paris. The capital of France is not Lyon. Therefore, ..." (148 tok/s); pp_3k 3,051 tok/s, its 8 tokens echo the text;
+    tg_shallow 459 tok EOS @ 156.9, tg_shallow_2 512 @ 155.1, both coherent (the pump / refrigerator texts as in section 7).
+  - Wait stats: 1,188 waits, **stalls_ge_1s 0, pending 0**, max 107.4 ms (4 waits in 100 ms-1 s during the RAM-expert reads).
+  - Finding: **pp_3k_b's 8 tokens are off-text** ("2025-01-"), unlike --batch 1 / 2 (" Railway signalling evolved ..."). The control
+    with the CPU path off (`FNX_EXPERT_RAM_GIB=4 FNX_Q6K_Q8=1`, cpux-ctl.*) is off-text too, and *differently* (' <div
+    style="text-align:center"><'): the first token comes from the prompt path, which the CPU path does not touch, so this is not
+    the CPU path; it is the RAM-expert / Q8 configuration's prompt read, and it is not reproducible between loads. Isolation below.
