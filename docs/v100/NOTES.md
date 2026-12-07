@@ -367,3 +367,29 @@ BT, BDONE parsed). Logs: ~/v100-work/logs/taskm/. Same profile as sections 6-7 (
 No hang on any path, so no cuda-gdb session and no source fix were needed in Task M. Open items (not V100 bugs): a `T_Q6_KH`
 decoder in cpu_experts.cpp would let FNX_CPU_EXPERTS run this file at its own numerics; FNX_DFLASH2 needs its drafter GGUF
 (engine-inkling2/tools/dflash2_gguf.py makes the inkling2 one; none exists here for Qwen4-35B).
+
+## 15. Task N: serving unit on edouble, http://100.64.0.11:8191 (2026-12-07)
+- Unit: `~/.config/systemd/user/scream-v100-brain.service` (systemd user unit, enabled; linger already on). Mirrors smallfries's
+  scream-brain.service without the ROCm env and the `Conflicts=` line.
+- Server: `~/llmstuff/Strata-scream-v100` (Strata v0.2.9 c62d5e3 + the relayed serve patches). **venv: system Python 3.14.4**,
+  `pip install -r requirements.txt`; no 3.12 needed.
+- Config: `terminal/scream-v100-brain.json` = smallfries's structure + profile-v100.json's args/env, `--max-context 262144`,
+  `--spec 2 --lookup 15 --batch 1`, model `qwen4-35b-a3b` (aliases qwen4-35b-a3b-udxl, scream-v100-edouble, qwen4-edouble).
+  Engine log: `logs/scream-v100-brain-engine.log`.
+- **No `"gpu"` key, on purpose**: with two cards listed the server appends `--layer-split`, which is not how strata-split-2 splits
+  (NCARD=2 is built in). The cards come from the env (`CUDA_VISIBLE_DEVICES=0,1`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`).
+- Load: engine 54.1 / 54.2 s, /health `loaded: true` ~60 s after start (two starts; cold page cache after a reboot not measured).
+  VRAM 15,768 MiB used per V100. FNX_SELFTEST passed on both cards at the first load, then removed from the serve config.
+- Listens on 100.64.0.11 only (the LAN address refuses, although the server's banner prints it). No API key: anyone on the tailnet
+  who can reach the port can use it. Not tested from genz840 or any other box.
+
+| check (from edouble) | result |
+|---|---|
+| /health | ok, max_context 262144, model qwen4-35b-a3b, loaded |
+| /v1/models | id + 3 aliases, meta.n_ctx 262144; a request by alias answers |
+| chat | "The capital of France is **Paris**." finish stop |
+| tools | `tool_calls` get_weather {"city":"Ljubljana","unit":"c"}, finish tool_calls; the tool result round trip answers from it |
+| streaming | SSE deltas + `[DONE]`; streamed tool call assembles to get_weather {"city":"Paris"}, finish tool_calls |
+| tg, 363 / 512 tok, temperature 0 | 193.2 / 191.6 tok/s |
+| tg, 326 / 512 tok, server's default sampling | 180.2 / 175.5 tok/s |
+| long prompt, 148,274 tok | read 3,914 tok/s, code at the start returned correctly |
