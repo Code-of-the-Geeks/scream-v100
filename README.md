@@ -1,70 +1,81 @@
 <div align="center">
 
-# 😱 Scream MI50
+# 😱 Scream V100
 
-**The Scream engines on one AMD MI50 (gfx906). Same trick, different retired card.**
+**The Scream engines on two NVIDIA V100-SXM2 (sm_70). Same trick, different retired datacenter card.**
 
 A fork of [Scream-P100](https://github.com/Megla123/Scream-P100) (MIT) — big MoE serving engines
-ported from CUDA/sm_60 to HIP/gfx906 via ROCm 6.3.4. On one 32 GB MI50 it runs
-**Qwen4-35B-A3B UD-Q4_K_XL faster than llama.cpp does on the same card**:
+built for Volta (CUDA 12.9, `compute_70`/`sm_70`). On 2x 16 GB V100 it runs
+**Qwen4-35B-A3B UD-Q4_K_XL 1.7-2.6x faster than llama.cpp does on the same file and box**:
 
-| | llama.cpp (same card, MTP) | **This port** (`strata-split-1`, spec 2) |
+| | llama.cpp (same file, same box) | **This port** (`strata-split-2`, spec 2) |
 |---|---:|---:|
-| ✍️ Writing | 72 tok/s | **82 tok/s** |
-| 📖 Reading (fresh) | 919 tok/s | **~1,150 tok/s** |
-| 📖 Reading at ~88k depth | 714 | **~1,080** |
-| ✍️ Writing at depth | 45 @66k, 30.7 @132k | **62-70 flat** |
-| Context | 65k practical | **262,144 fits** (~1.1 GiB VRAM spare) |
+| ✍️ Writing | 106-109 tok/s | **189-273 tok/s** |
+| 📖 Reading (fresh) | 2,356-2,930 tok/s | **3,150-3,680 tok/s** |
+| 📖 Reading at 60.5k depth | 2,116-2,579 | **4,292** |
+| Context | 65k tested | **262,144 serving · 786,432 max stable** |
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![GPU: MI50](https://img.shields.io/badge/GPU-MI50%2032%20GB%C2%B7gfx906-c71f45)
-![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4-c71f45)
+![GPU: 2x V100-SXM2](https://img.shields.io/badge/GPU-2x%20V100--SXM2%2016%20GB%C2%B7sm_70-c71f45)
+![CUDA 12.9](https://img.shields.io/badge/CUDA-12.9-c71f45)
 ![API: OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991)
 
 </div>
 
-Correctness gates passed: kernel selftest (4 checks), draft/expert conversions **bit-exact vs
-gguf-py on 2,762,496 values**, needle-in-haystack QA at 83k tokens (3/3), coherent continuations,
-STOP mid-stream cancels. Engineering log: [docs/gfx906/PORT_NOTES.md](docs/gfx906/PORT_NOTES.md).
+Correctness gates passed: kernel selftest on both cards (wmma, expert tile, dense product, dp4a,
+recurrent step — tolerances untouched), cross-card wait stats clean at 262k ctx (396 waits, 0 >= 1 s,
+max 79 ms), needle-in-haystack QA 3/3 from 57k up to 730k, coherent continuations, STOP mid-stream
+cancels. Engineering log with every number and dead end:
+[docs/v100/NOTES.md](docs/v100/NOTES.md).
 
-## Quick start (ROCm 6.3.4)
+## Quick start (CUDA 12.9, host g++-13)
 
 ```bash
-git clone -b gfx906 https://github.com/Code-of-the-Geeks/scream-mi50.git && cd scream-mi50
-export ROCM_PATH=/opt/rocm-6.3.4
-# hipcc needs the distro-header pins (see docs/gfx906/README.md); link rpath -> /opt/rocm-6.3.4/lib
-make -f Makefile.gfx906 MODEL=q35 NCARD=1 B=$PWD/build-gfx906-n1 -j4   # single-card engine, ~12-15 min
+git clone https://github.com/Code-of-the-Geeks/scream-v100.git && cd scream-v100
+make -f Makefile.v100 -j4    # build-v100/strata-split-2, ~40 min (kernels_p2 ~25 min)
 ```
 
 Model: [Unsloth Qwen4-35B-A3B UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
-(36 GB merged single file; Apache-2.0). Serve through Strata v0.2.9's server with a terminal
-config pointing `exe` at `strata-split-1`; bring-up kit and profiles (256k, spec 2):
-[tools/gfx906/bringup/](tools/gfx906/bringup/). Runtime for one card:
-`FNX_PEER=0 FNX_PF_RCCL=0 FNX_HC_GRID=60 FNX_ARENA=0`, `FNX_SELFTEST=1` once per build.
+(36 GB merged single file, Apache-2.0, sha256 `fbb5c8fd...9f595b` verified). Serve through Strata
+v0.2.9's server with a terminal config pointing `exe` at `strata-split-2` — working config, unit
+file and the Strata serve patches: [tools/v100/serve/](tools/v100/serve/) and
+[patches/serve/](patches/serve/). Bench kit: [tools/v100/](tools/v100/) (`bench.py`, `drive.py`,
+`mkvocab.py`, `mkneedle.py`). Runtime for two cards:
+`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 CUDA_MODULE_LOADING=EAGER` plus upstream's
+2x P100 profile (`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) and `FNX_PLE_RAM=1`; `FNX_SELFTEST=1`
+once per build.
 
 ## What the port changed
 
-- **`FNX_GFX906` shim** (`engine/src/gfx906/gfx906_compat.h`): `cuda* -> hip*`, warp32 semantics
-  pinned on wave64, native `v_dot4_i32_i8` / `v_pk_fma_f16` replacing the P100's emulations.
-  No `cuda*` symbols renamed; the repo's RDNA HIP branch is not used (needs WMMA).
-- **Single-card build (`FNX_NCARD=1`)**: two logical cards on one GPU deadlock on spin-waits
-  shared with HIP's hardware-queue multiplexing (36 silent 4.5 s stalls per 3k prompt). One card,
-  no cross-card waits: fresh prefill **31x** faster (37 → 1153 tok/s).
-- **Q5_0/Q5_K PLE + draft-layer support**, MTP optional (`--mtp nextn --spec 2`), gfx906 accepted
-  in `check_cards`, selftest reference fixed (its tolerance was RDNA-only; the kernel was bit-exact).
+- **sm_70 build of the `FNX_ARCH=60` compute paths** (`-gencode arch=compute_70,code=sm_70`,
+  `FNX_CARD_ARCH=70` for the card check). Upstream's `FNX_ARCH=70` selects Volta tensor-core expert
+  tiles that do not exist for this model's repacked experts — do not reach for it.
+- **A real Volta bug found and fixed** (NOTES §5): `k_hc` named all 32 lanes in `__shfl_xor_sync`
+  but only 16 reach it. Pascal tolerates the full mask; Volta's independent thread scheduling waits
+  for the 16 that never come and the first decode window hangs forever. Fix: live-lane member mask
+  (`__ballot_sync`), arithmetic bit-identical, proven with cuda-gdb and a 20-line repro. A static
+  audit of all 171 warp-primitive call sites found no other risky site (NOTES §13).
+- **Host-ring cross-card waits measured, not assumed**: `FNX_WAIT_STATS` instruments
+  `cuStreamWaitValue32` — zero >= 1 s waits at serving ctx; past 262k, per-chunk attention waits
+  appear (max 3.5 s at 730k) with none pending and answers correct.
+- **NVLink P2P measured but not used**: the engine's CUDA tree is host-ring-only; a probe shows P2P
+  1.2-4x faster per exchange, estimated <= ~5% decode gain — an open follow-up, not a feature.
+- **Verified optional paths**: `--batch 2` (two slots decode together ~245 tok/s, both coherent),
+  `FNX_CPU_EXPERTS` (only with `FNX_Q6K_Q8=1`, whose lossiness deterministically derails one 8-token
+  continuation — documented, not shipped). `FNX_DFLASH2` untested (no Qwen4 drafter GGUF).
 
-Everything with numbers and dead ends: [docs/gfx906/README.md](docs/gfx906/README.md) ·
-ISA findings: [docs/gfx906/FINDINGS.md](docs/gfx906/FINDINGS.md) ·
-dual-MI50 16 GB bring-up: [docs/gfx906/HANDOVER-DUAL-MI50.md](docs/gfx906/HANDOVER-DUAL-MI50.md) ·
-per-file port map: [docs/gfx906/PORTMAP.md](docs/gfx906/PORTMAP.md) ·
-patches vs upstream: [patches/gfx906/](patches/gfx906/).
+## Serving
 
-## Branches & provenance
+OpenAI-compatible via Strata v0.2.9 (`/v1/chat/completions`, tool calls, streaming, ~60 s load at
+262k ctx). Qwen4 is natively multimodal: an mmproj vision tower runs as a separate `strata-vision`
+process on a spare card — recipe and E2E evidence in NOTES §16. The gfx906/MI50 sister port lives
+at [Code-of-the-Geeks/scream-mi50](https://github.com/Code-of-the-Geeks/scream-mi50).
 
-- `gfx906` — our port (default branch). Based on upstream `20e8f0b`.
-- `main` — tracks upstream tip, clean for merges.
+## Provenance
+
+- `main` — our V100 port (default branch); history carries the gfx906 port and upstream beneath it.
 - Upstream [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) (MIT) by Megla123;
   LICENSE and NOTICE.md retained unmodified, the original README preserved in
-  [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md). Port work (C) Code of the Geeks, same MIT terms.
-  The P100 story — 145 tok/s on two Tesla P100s, `q4e` multi-chat, Inkling 2 — is upstream's;
+  [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md). Port work (C) Code of the Geeks, same MIT
+  terms. The P100 story — 145 tok/s on two Tesla P100s, `q4e` multi-chat, Inkling 2 — is upstream's;
   support them at [ko-fi.com/megla123](https://ko-fi.com/megla123).
