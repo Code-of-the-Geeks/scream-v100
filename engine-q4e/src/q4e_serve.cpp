@@ -252,7 +252,9 @@ private:
         return cand_[(size_t) keep - 1].second;
     }
 
-    const Sampling& s_;
+    // its own copy: a batch slot's request ends with the line that admitted it, and a reference left the slot reading
+    // freed memory (Klepet's 100k-token logit_bias is unmapped when freed: SIGSEGV with two Klepet chats at once, 8 Dec 2026)
+    const Sampling s_;
     const int vocab_;
     std::mt19937_64 rng_;
     std::vector<float> row_;

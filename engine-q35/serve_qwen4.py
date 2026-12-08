@@ -3,7 +3,7 @@
 serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
 The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
-config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Five changes:
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Six changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
@@ -14,6 +14,9 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
     where the picture goes; the server tokenizes the text. strata-vision has to be built after this change.
   - a request's logit_bias with --batch on the q4e engine (INFO engine=q4e): Strata refuses it for any engine running batch
     slots; q4e applies it in the slot. Other engines are refused as before.
+  - a batch read q4e refuses for room ("... has nowhere to go": the prompt and the decoding conversation are both longer than
+    an extra slot) waits for that conversation to end: Strata gave up after 6 refusals (~5 s) with a 503, so a second chat
+    with a long prompt failed while the first one still wrote. Such refusals count 1/400 (~25 minutes of tries).
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -68,4 +71,10 @@ sub(Path(sys.argv[1]) / "tools" / "vision" / "gguf_meta.h",
 sub(D / "logit_bias.py", """        if getattr(engine, "batch", 0):""",
     """        # q4e applies a request's list in its batch slot too (BGEN takes the same keys as GEN, each slot its own picker)
         if getattr(engine, "batch", 0) and getattr(engine, "info", {}).get("engine") != "q4e":""")
+sub(D / "server.py", """                        refused += 1
+                        print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot \"""",
+    """                        # q4e's "... has nowhere to go": no slot holds this prompt while another conversation decodes;
+                        # it waits for that one to end (a long reply takes minutes) instead of a 503 after 6 tries
+                        refused += 1 / 400 if "has nowhere to go" in str(e) else 1
+                        print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot \"""")
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")
