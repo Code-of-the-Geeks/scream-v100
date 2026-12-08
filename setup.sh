@@ -21,8 +21,9 @@
 #   bash setup.sh /data/flash-next --ram 64                   # a machine with 64 GB of RAM (README, "64 GB of RAM")
 #   bash setup.sh /data/flash-next-q4 --model q4_k_xl         # Unsloth's UD-Q4_K_XL (README, "Unsloth's UD-Q4_K_XL")
 #   bash setup.sh /data/edge0 --model edge0                   # Edge0's Edge0-145B-NVFP4 (README, "Edge0-145B")
-#   bash setup.sh /data/qwen4-35b --model qwen4_35b           # Qwen4-35B-A3B, Unsloth's UD-Q4_K_XL (docs/QWEN4-35B.md)
-#   bash setup.sh /data/qwen4-35b-q4e --models /data/qwen4-35b/models --model qwen4_35b --engine q4e   # the same on q4e: four chats at once (docs/Q4E.md)
+#   bash setup.sh /data/qwen4-35b --model qwen4_35b           # Qwen4-35B-A3B (Unsloth's UD-Q4_K_XL) on q4e, our own engine:
+#                                                             # profile.json four chats at once, profile-one.json one chat (docs/Q4E.md)
+#   bash setup.sh /data/qwen4-35b-split --models /data/qwen4-35b/models --model qwen4_35b --engine split   # the same on strata-split-2 (docs/QWEN4-35B.md)
 #   bash setup.sh /data/flash-next-coder --models /data/flash-next/models --coder   # the Coder's experts only (README, "Coder")
 #   bash setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast   # the fast UD-Q4_K_XL, lossy
 #   bash setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32   # the same with 32 GB of RAM
@@ -32,11 +33,11 @@
 # Options:
 #   --model M        iq3_s (default): ISTA-DASLab's GSQ-RCO IQ3_S; q4_k_xl: Unsloth's UD-Q4_K_XL (512k, needs 96 GB of RAM, or
 #                    64 GB with --ram 64); edge0: Edge0's Edge0-145B-NVFP4 (512k, needs 96 GB of RAM); qwen4_35b: Qwen4-35B-A3B,
-#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'MODEL=q35 bash build.sh' first; of the
-#                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md)
-#   --engine E       for --model qwen4_35b: split (default), strata-split-2; q4e: our own engine for several conversations at once
-#                    (run 'bash engine-q4e/build.sh' first; four at a time, pictures as on split; docs/Q4E.md). The other models:
-#                    split only
+#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; on q4e: run 'bash engine-q4e/build.sh' first; of the options below
+#                    that change the profile only --no-pictures; docs/Q4E.md)
+#   --engine E       for --model qwen4_35b: q4e (default), our own engine (two configs: profile.json four chats at once,
+#                    profile-one.json one chat that reads faster; docs/Q4E.md); split: strata-split-2 (run 'MODEL=q35 bash
+#                    build.sh' first; docs/QWEN4-35B.md). The other models: split only
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -114,7 +115,7 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
 [ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE=split MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
+MODEL=iq3_s ENGINE= MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
@@ -146,6 +147,9 @@ done
 [ "$PICTURES_GPU" = 0 ] || [ "$RAM" = 96 ] || die "--pictures-gpu: the default 96 GB mode only (docs/GUIDE.md, \"Pictures on a card\")"
 [ "$FAST" = 0 ] || [ "$MODEL" = q4_k_xl ] || die "--fast: only with --model q4_k_xl (the settings were measured on UD-Q4_K_XL only)"
 [ "$FAST" = 0 ] || [ "$PRIOR" = 0 ] || die "--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out"
+if [ -z "$ENGINE" ]; then   # Qwen4-35B-A3B runs on q4e unless --engine split; the other models on strata-split-2
+  if [ "$MODEL" = qwen4_35b ]; then ENGINE=q4e; else ENGINE=split; fi
+fi
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
 if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||

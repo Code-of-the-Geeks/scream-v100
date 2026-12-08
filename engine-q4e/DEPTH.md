@@ -24,10 +24,7 @@ All of them keep the bits: the same kernels' values, lists and sums in another o
 - `Q4E_SELR=1`: the one-block selection reads a token's scores once (`k_idx_selr`: thread i keeps the bits of a run of blocks, up
   to 16 or 32 a thread, the four radix passes count from registers, two scans make the lists) instead of once a pass and again
   for the lists (`k_idx_sel`). Tokens of up to `SELR_MAX` = 32,768 blocks before the deep line; past it `k_idx_sel` as before.
-  The reader's one-block selection takes the same switch. `Q4E_SELR=2` (7 Dec, the release profile): `k_idx_selq`, the same runs
-  with three radix passes of 12, 12 and 8 bits into one histogram (thread x counts 4 bins from the top, one scan finds the
-  threshold's bin) instead of four 8-bit passes into a histogram a warp: 40 → 23 µs a layer at 36k (`bench/mb_sel.cu`, the same
-  lists); up to 16,384 blocks with 16 a thread, to 32,768 with 32.
+  The reader's one-block selection takes the same switch.
 - `Q4E_SEL_DEEP=n`: the line (visible blocks) from which a window's token selects with `k_sel_*` (default 16,384; 2,048 at
   least). The lists are the same wherever the line is. For finding the cheaper side at each depth: e.g. 4096, 8192, 32768, 65536.
 - `Q4E_IDX_GRID=n`: `k_idx_score_w` over a grid of n blocks instead of `MAXPOS / 256` (3,072 at 768k), each block taking tiles
@@ -55,6 +52,32 @@ All of them keep the bits: the same kernels' values, lists and sums in another o
   `k_sel_*` too, instead of the one-block `k_idx_sel` / `k_idx_selr`) and `Q4E_SEL_BOUND=0` (`k_sel_hist` + `k_sel_cand` over 64
   blocks a token instead of the one-block `k_sel_bound`). `bench/mb_sel.cu` times every path at 36k, 137k and 529k for T 1, 2, 4,
   on random scores and on scores with many ties, and checks each against `k_idx_sel`'s lists.
+- `Q4E_ON=msel,mscore` (7 Dec): the same two for several conversations' windows (`--batch`, slots). `msel`: each row selects with
+  `k_idx_selq` (the `Q4E_SELR=2` kernel, the row's position from the layout) instead of `k_idx_sel`; a slot 0 row past `SELR_MAX`
+  (131k positions) keeps `k_idx_sel` in a second launch. `mscore`: the scores with `k_idx_score_p<T, true>` (entry `blockIdx.y`
+  over its slot's keys) instead of `k_idx_score_w<true>`, for windows of up to 8 rows. The same lists and scores (`Q4E_MULTI=4`
+  over long prompts: the same files). Slot 0 at 36k beside a short slot: windows 3.6 to 4.7 % shorter.
+- Tried and dropped (7 Dec): `Q4E_ON=ipri` (the indexer's stream at the highest priority, graphs by node priority: T1 -0.5 %, T4
+  +1.3 %); a selection by a sample's bound and the candidates' ranks counted (the same lists, 10x slower: the count is O(n^2) on
+  one SM); a bound from the threads' maxima (Strata's idea) before `k_sel_fin` (the same lists, 28.8 / 43.3 / 95.3 us at 36k / 137k
+  / 529k against `selq` 22.8 / `bound` 35.4 / 49.1). The one-block selection is near its floor at about 20 us.
+
+- 8 Dec, all exact (d14/ 32/32, 36k greedy files, `Q4E_MULTI=4` files the same), off by default:
+  - `Q4E_ON=a3p`: `k_w_attn3p`, the next tile's K / V rows loaded while the current one is summed (`bench/mb_a3p.cu`: 1.10 to
+    1.17x the kernel; windows at 36k -0.03 ms).
+  - `Q4E_ON=rbf`: the router's rows read as BF16 when every F32 of them is one (this GGUF's are: low halves 0), 1 MB a layer
+    instead of 2 (short windows -0.08 / -0.12 / -0.11 ms at T 1 / 2 / 4).
+  - `Q4E_ON=ifirst`: I1's projection on the main stream before the fork (no gain: 36k T 2 -0.04, T 4 +0.06 ms).
+  - `Q4E_ON=gq8w`: `k_gq8` in blocks of 16 warps for windows of 3 or more (x in shared memory left one block of 8 warps an SM at
+    T 4; a row is still one warp's). Short windows T 3 / 4 / 5 -0.17 / -0.25 / -0.40 ms; with `rbf`, fresh writing with MTP 3
+    (16 prompts x 128, the CLI) 160.2 / 160.3 -> 163.0 / 162.9 tok/s.
+  - `Q4E_TREESTAT=1` (a measurement): each MTP draft's runner-up. Fresh, MTP 3: drafts right 81-86 % by depth, the runner-up right
+    in 5-8 % of the positions; one more window row costs ~2.2-2.7 ms of a ~14 ms round of 2.3 tokens, so tree drafts do not pay here.
+  - Timing only: `Q4E_SKIP=iscore`, `isel`, `a3`, `deep`, `fill` (the deep path's and the fill's launches cost 0.07 and 0.04 to
+    0.08 ms a window at 36k, where they have no work); `Q4E_SCDUMP=file` dumps every row's block scores (a selection from the last
+    window's bound was measured with it and dropped: 15 to 50 % of the rows at 36k, 7 to 47 % at 137k, would have fallen back).
+  - nvprof in the graphs (36k, T 1, an attention layer): `k_w_attn3` 36 us, `k_idx_selq` 27, `k_bbf16` 15, `k_idx_score_p` 12,
+    `k_w_attn3c` 11, `k_idx_kpq` 9; the main stream waits ~56 us a layer for the indexer's chain.
 
 ## Profile of the steps (`Q4E_PROF=2`)
 

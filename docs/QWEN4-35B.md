@@ -3,8 +3,10 @@
 > ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
 > the same day. One other machine has run it since, with UD-IQ4_XS and pictures ("Pictures" below); more reports are welcome.
 
-This page is about Qwen4-35B-A3B on `strata-split-2`, the engine for one conversation at a time. For several at once (up to
-four, each with its own drafts, the same answers as alone) it runs on **q4e**, our own engine: [Q4E.md](Q4E.md).
+> 🆕 **Since 8 Dec 2026 Qwen4-35B-A3B runs on q4e by default**, our own engine: it writes, edits and reads faster than the
+> build below and serves one chat at a time or four at once, every answer the same as alone ([Q4E.md](Q4E.md)). `setup.sh
+> --model qwen4_35b` sets up q4e; this page is about `strata-split-2`'s build for it, which stays (`--engine split`) and
+> writes a little faster right after a long read.
 
 Alibaba's **Qwen4-35B-A3B** is a 35B MoE with about 3B active parameters, 256 experts, 8 of them a token, 40 layers and an
 MTP draft layer. It has a native context of 1,048,576 tokens. Its architecture is Flash-Next's (`qwen4exp`: hyper-connections,
@@ -88,13 +90,13 @@ about 40 GB of disk.
 
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
-MODEL=q35 bash build.sh                          # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
-bash setup.sh /data/qwen4-35b --model qwen4_35b  # Strata v0.2.9, the model (36 GB), tokenizer, run config
-bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http://127.0.0.1:8080/v1, loaded in about a minute
+MODEL=q35 bash build.sh                                       # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
+bash setup.sh /data/qwen4-35b-split --model qwen4_35b --engine split  # Strata v0.2.9, the model (36 GB), tokenizer, run config
+bash run.sh /data/qwen4-35b-split                             # OpenAI-compatible API on http://127.0.0.1:8080/v1, in about a minute
 ```
 
 - `build.sh` without `MODEL` still builds the Flash-Next engine into `build/`. The two builds sit side by side.
-- `setup.sh --model qwen4_35b` downloads the two shards from `unsloth/Qwen4-35B-A3B-GGUF` (pinned revision
+- `setup.sh --model qwen4_35b --engine split` downloads the two shards from `unsloth/Qwen4-35B-A3B-GGUF` (pinned revision
   `85a51187`) and checks them against SHA-256. It also:
   - makes the tokenizer folder from the GGUF;
   - teaches Strata's server Qwen4's chat template (`engine-q35/serve_qwen4.py`, below);

@@ -12,10 +12,11 @@
              flash-next-q4_k_xl-512k.template.json (README, "Unsloth's UD-Q4_K_XL"; its 256k one with
              --template profile/flash-next-q4_k_xl-256k.template.json); edge0: Edge0's Edge0-145B-NVFP4,
              flash-next-edge0-512k.template.json (README, "Edge0-145B"); qwen4_35b: Unsloth's UD-Q4_K_XL of Qwen4-35B-A3B,
-             qwen4-35b-q4_k_xl-768k.template.json (docs/QWEN4-35B.md; its draft layer is in the GGUF, so --mtp is unused, and its
-             engine is build-q35/split/strata-split-2; with --engine q4e qwen4-35b-q4e-768k.template.json and engine-q4e/build/q4e)
---engine     for qwen4_35b: split (default), strata-split-2; or q4e, our own engine for several conversations at once
-             (docs/Q4E.md: four at a time, pictures in each). The other models: split only
+             on q4e (engine-q4e/build/q4e) qwen4-35b-q4e-768k.template.json, or its -one template with --one-chat (docs/Q4E.md);
+             with --engine split qwen4-35b-q4_k_xl-768k.template.json and build-q35/split/strata-split-2 (docs/QWEN4-35B.md; its
+             draft layer is in the GGUF, so --mtp is unused)
+--engine     for qwen4_35b: q4e (default), our own engine (four chats at once, or one with --one-chat; docs/Q4E.md); split:
+             strata-split-2. The other models: split only (the default for them)
 --one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
              chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
@@ -88,9 +89,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", required=True)
     ap.add_argument("--model", choices=sorted(MODELS), default="iq3_s")
-    ap.add_argument("--engine", choices=["split", "q4e"], default="split",
-                    help="--model qwen4_35b only: q4e, our own engine for several conversations at once (engine-q4e/, bash "
-                         "engine-q4e/build.sh; docs/Q4E.md); split (default): strata-split-2")
+    ap.add_argument("--engine", choices=["split", "q4e"],
+                    help="q4e (the default for --model qwen4_35b), our own engine (engine-q4e/, bash engine-q4e/build.sh; "
+                         "docs/Q4E.md); split (the default for the other models): strata-split-2")
     ap.add_argument("--mtp", required=True)
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--vision-exe")
@@ -146,6 +147,8 @@ def main():
     if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
+    if a.engine is None:   # Qwen4-35B-A3B on q4e unless --engine split
+        a.engine = "q4e" if a.model == "qwen4_35b" else "split"
     if a.one_chat and a.engine != "q4e":
         sys.exit("--one-chat: with --engine q4e only")
     if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
