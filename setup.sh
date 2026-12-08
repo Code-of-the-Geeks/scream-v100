@@ -193,8 +193,24 @@ gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
 
 # ------------------------------------------------------------------ checks
 [ -x "$EXE" ] || die "no $EXE: run '$BUILD_CMD' first"
-[ -d "$GG/gguf-py/gguf" ] || die "no $GG/gguf-py: run 'bash build.sh' first (it fetches llama.cpp)"
 for t in git curl sha256sum python3; do command -v $t >/dev/null || die "$t is needed"; done
+# llama.cpp at build.sh's pinned commit: its gguf-py and the picture encoder's sources. q4e's build does not fetch it, so
+# setup.sh does when it is missing (the same commit as build.sh's LLAMA_COMMIT)
+LLAMA_REPO=${LLAMA_REPO:-https://github.com/ggml-org/llama.cpp.git}
+LLAMA_COMMIT=3cf03257f219afbe7334045ff7c6a06ac68c627d
+if [ ! -d "$GG/gguf-py/gguf" ]; then
+  if [ "$CHECK" = 1 ]; then
+    todo "fetch llama.cpp $LLAMA_COMMIT into $GG"
+  else
+    say "fetching llama.cpp $LLAMA_COMMIT into $GG (its gguf-py and the picture encoder's sources)"
+    mkdir -p "$GG"
+    [ -d "$GG/.git" ] || git -C "$GG" init -q
+    git -C "$GG" remote get-url origin >/dev/null 2>&1 || git -C "$GG" remote add origin "$LLAMA_REPO"
+    git -C "$GG" fetch -q --depth 1 origin "$LLAMA_COMMIT" || die "fetching llama.cpp failed (run setup.sh again)"
+    git -C "$GG" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    [ -d "$GG/gguf-py/gguf" ] || die "no $GG/gguf-py after fetching llama.cpp"
+  fi
+fi
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "Python 3.10 or newer is needed"
 if grep -qs '^STRATA_SPLIT_PF_JOB:[A-Z]*=64$' "$HERE/build/CMakeCache.txt"; then
   say "note: this engine was built with prompt-path jobs of 64 rows; one built with the current 'bash build.sh' (96 rows) reads long prompts faster (README, \"Build\")"
