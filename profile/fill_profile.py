@@ -16,6 +16,8 @@
              engine is build-q35/split/strata-split-2; with --engine q4e qwen4-35b-q4e-768k.template.json and engine-q4e/build/q4e)
 --engine     for qwen4_35b: split (default), strata-split-2; or q4e, our own engine for several conversations at once
              (docs/Q4E.md: four at a time, pictures in each). The other models: split only
+--one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
+             chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
 --tokenizer  the tokenizer folder (vocab.json, merges.txt, chat_template.jinja ...; README, "The tokenizer folder")
 --vision-exe Strata's strata-vision; leave it out to run without pictures (the "vision" block and --vision go)
@@ -113,6 +115,7 @@ def main():
     ap.add_argument("--coder", action="store_true", help="only the Coder release's experts (README, \"Coder\")")
     ap.add_argument("--fast", action="store_true",
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
+    ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
     ap.add_argument("--template", help="another template than the model's")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -143,10 +146,12 @@ def main():
     if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
+    if a.one_chat and a.engine != "q4e":
+        sys.exit("--one-chat: with --engine q4e only")
     if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
         if a.model != "qwen4_35b":
             sys.exit("--engine q4e: only with --model qwen4_35b")
-        template = "qwen4-35b-q4e-768k.template.json"
+        template = "qwen4-35b-q4e-768k-one.template.json" if a.one_chat else "qwen4-35b-q4e-768k.template.json"
         if not a.exe:
             a.exe = str(RELEASE / "engine-q4e" / "build" / "q4e")
     if a.model == "qwen4_35b":

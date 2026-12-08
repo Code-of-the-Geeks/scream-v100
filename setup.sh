@@ -11,6 +11,7 @@
 #                         Qwen4-35B-A3B, whose draft layer is in its GGUF
 #   DATA/strata-v0.2.9/build-vision/bin/strata-vision   the picture encoder (not with --no-pictures)
 #   DATA/profile.json     the run config (profile/fill_profile.py); an existing one is kept
+#   DATA/profile-one.json with --engine q4e: the one-chat config (one conversation at a time, reads faster; run.sh --config)
 #
 # A step whose result is already there is skipped, so after an interruption it is simply run again.
 #
@@ -472,10 +473,17 @@ else
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
     --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --out "$CFG"
+  # q4e: also the one-chat config (one conversation at a time, the read in chunks of 4096; docs/Q4E.md, "One chat or four")
+  if [ "$ENGINE" = q4e ] && [ ! -f "$DATA/profile-one.json" ]; then
+    python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" ${vis[@]+"${vis[@]}"} \
+      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --one-chat --out "$DATA/profile-one.json"
+  fi
 fi
+CFG1=$DATA/profile-one.json
 
 if [ "$CHECK" = 1 ]; then
   say "$TODO step(s) to do"
 else
   say "done. Start it with: bash $HERE/run.sh $DATA"
+  if [ "$ENGINE" = q4e ] && [ -f "$CFG1" ]; then say "one conversation at a time (reads faster): bash $HERE/run.sh $DATA --config $CFG1"; fi
 fi

@@ -159,6 +159,21 @@ bash run.sh /data/qwen4-35b-q4e                                            # Ope
 - For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (the engine says at load how many slots
   of that size fit, and lowers the count if they do not).
 
+### One chat or four
+
+`setup.sh --engine q4e` writes two configs. `profile.json` serves four conversations at once; `profile-one.json`
+(`profile/qwen4-35b-q4e-768k-one.template.json`, `fill_profile.py --one-chat`) serves one at a time (others wait their turn):
+no extra slots, and the memory they took goes to the read's buffers, so prompts are read in chunks of 4,096 instead of 2,048
+(`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=1870`: slot 0's cache on the cards stays at ~46k positions, 0.19 GB left).
+
+```bash
+bash run.sh /data/qwen4-35b-q4e --config /data/qwen4-35b-q4e/profile-one.json
+```
+
+Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,840 / 1,832** against 1,727 / 1,727 with four slots
+(+6 %); fresh writing 155.6 / 155.5 against 155.4 / 155.4, edits 298.7 / 310.8 against 298.3 / 310.9, writing after the 36k read
+129.0 / 129.1 against 129.2 / 129.0: the same.
+
 ## Settings
 
 | Variable | Default (profile) | What |
