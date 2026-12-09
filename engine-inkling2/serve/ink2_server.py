@@ -1685,7 +1685,7 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
         return bool(no_tools) and (t == T_TOOL or (out and out[-1] == T_MODEL and t not in SPECIAL and t != EOS))
     req = dict(req)
     while True:
-        t_req, t_first, final, keep, rewind = time.time(), None, None, None, None
+        t_req, t_first, final, keep, rewind, read = time.time(), None, None, None, None, None
         r = dict(req, tokens=ids + out, max=mx - len(out), stream=1)
         if ban_next:
             r["ban"] = sorted(ban_next)
@@ -1738,6 +1738,8 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                     STATE["n_decoded"], STATE["part"] = len(out), parts.mode
                     if keep is not None or rewind is not None:
                         break
+                elif "read" in msg:   # p85: the read's numbers before the first token
+                    read = msg["read"]
                 elif "tokens" in msg:
                     final = msg
         finally:
@@ -1751,9 +1753,13 @@ def reply(ids, mx, req, service, on_part=None, mode="c", stream_names=(), budget
                 tot[k] += final.get(k, 0)
         elif keep is None and rewind is None:
             raise RuntimeError("the engine closed without an answer")
-        else:   # the cut run sends no totals: its times from here
-            tot["cached"] = tot["cached"] if tot["cached"] is not None else 0
-            tot["read_s"] += (t_first or t_req) - t_req
+        else:   # the cut run sends no totals: the read's from its first line (p85; issue #45: a cut reply said cached 0, the turn
+            # after a long answer looked read from the start), its times from here; an engine without that line: the expected prefix
+            if tot["cached"] is None:
+                tot["cached"] = read["cached"] if read else predict_cache(ids)
+                if read:
+                    tot["back"], tot["ckpts"] = read.get("back"), read.get("ckpts")
+            tot["read_s"] += read["read_s"] if read else (t_first or t_req) - t_req
             tot["write_s"] += time.time() - (t_first or t_req)
         if rewind is not None:   # the engine writes on from pos with the banned tokens left out there
             pos, toks, why = rewind

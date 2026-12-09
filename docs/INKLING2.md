@@ -490,6 +490,17 @@ Checked on the real engine with DFlash 2, 125 W a card:
 
 `INK2_JSON_SCHEMA=0` ignores `response_format` as before; `INK2_ANSWER_RESERVE=0` turns the reserve off.
 
+**A cut reply's cached count (p85, 9 Dec, issue #45).** The engine sends its totals (the cached prompt tokens among them) in
+its last line. A reply the server cuts (a loop, the budget, the answer reserve) never gets that line, and the server counted
+its prompt as read from token 0: `timings.cache_n` 0 and `prompt_n` the whole prompt, though the engine had gone back to
+its checkpoint as always. The reserve made this common: at `max_tokens` 400 it closes any reasoning past 300 tokens. Now
+the engine sends the read's numbers in a line of their own before the first token (`{"read": {"cached": .., "read_s": ..,
+"back": .., "ckpts": ..}}`; older servers skip it), and the server takes them from there. An engine built before p85
+gets the server's estimate, the one `/slots` shows while a prompt is read. Nothing else changes: the same tokens, bit for
+bit. Checked with `tools/conversation_check.py` (262144, DFlash 2): step 3b said `read 13068, cached 0` before, though its first
+byte came after 0.63 s (the first turn's real read of 13k tokens: 17 s); with p85 `read 117, cached 12951`, and 12984 (the
+estimate) with an engine from before p85.
+
 ## Attention at depth: the int8 rows up front (p70, p72, 27 Nov)
 
 [![Inkling 2 Mini, p70 + p72: writing at 240k 36.8 to 43.5 tok/s without drafts and 38.4 to 42.2 with them, every token the same, 185 W a card](inkling2-p72.jpg)](#attention-at-depth-the-int8-rows-up-front-p70-p72-27-nov)
