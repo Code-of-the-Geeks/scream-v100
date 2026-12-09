@@ -485,4 +485,9 @@ unique run-ID lines so no prefix-cache hits — `cached_tokens` 0 everywhere):
   P1000 `cuda_device 2`). E2E: red/green/white test PNG -> "red left half, a green right half, and a small
   white square in the lower-left corner" (0.71 s). Text sanity after the vision restart: 391.
 - Bench harness, fixtures and the drift analysis live in genz840 `~/.hermes/cache/scratch/q4e-spike` +
-  `q4e-diff` (scratch, prunable) — archiving into `docs/v100/` is an open offer, not done yet.
+  `q4e-diff` (scratch, prunable) — archiving into `docs/v100/` is an open offer, not done yet.- Fork merge verification (2026-12-09): both engines rebuilt from the merged tree. `strata-split-2`
+  (Makefile.v100, out-of-tree `B=build-v100-mergecheck`): `FNX_SELFTEST=1` **passed on both cards**
+  (wmma, expert tile, dense product, dp4a, recurrent step), loaded in 47.4 s (ctx 262144, MTP K=2,
+  int8 KV pool 808,320 free), sanity 391. q4e (build.sh + sm_70 flag): loaded in 75.7 s, sanity 391,
+  generated 202.9 tok/s (drafts 10/16) with the Dec-7 blob. Deployed binaries untouched throughout
+  (rollback = the original build-v100 tree); mergecheck artifacts deleted after verification.
