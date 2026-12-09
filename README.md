@@ -22,6 +22,24 @@ built for Volta (CUDA 12.9, `compute_70`/`sm_70`). On 2x 16 GB V100 it runs
 
 </div>
 
+**Current serving engine (since 2026-12-09): upstream's [q4e](docs/Q4E.md)**, merged into this
+fork (`megla123/main` @ `bdb2f60`). Same box, same GGUF, one chat (ctx 262,144, `--spec 2`,
+batch 1). A/B spike with a dedicated harness (fixtures ported from upstream's `bench.py`; a
+unique run-ID line per request so the prefix cache cannot fake results). Wall tok/s:
+
+| workload | strata-split-2 | **q4e + Dec-7 MTP blob** | delta |
+|---|---:|---:|---:|
+| Writing (12 prompts x 400 tok, x3) | 177.6 | **217.0** | +22.2% |
+| Code/doc edits (4,388 / 6,691 tok out) | 335.1 | **418.8** | +25.0% |
+| Reading (36,184-token fresh prompt, x2) | 3,899.7 | 3,710.4 | -4.9% |
+
+The MTP blob is unsloth's Dec-7 retrained draft layer (`blk.40.*`), overlaid at load time via
+`Q4E_MTP_BLOB` (593,886,208 B extracted from the re-uploaded shard) - no model re-download.
+`numactl --interleave=all` measured as noise (+0.4-1.0%), not adopted. Deployed as the
+`scream-v100-q4e` unit ([tools/v100/serve/](tools/v100/serve/)), vision on the P1000; the split
+engine above is kept as the one-command rollback. Full numbers, method and the upstream drift
+analysis: [docs/v100/NOTES.md](docs/v100/NOTES.md) section 17.
+
 Correctness gates passed: kernel selftest on both cards (wmma, expert tile, dense product, dp4a,
 recurrent step — tolerances untouched), cross-card wait stats clean at 262k ctx (396 waits, 0 >= 1 s,
 max 79 ms), needle-in-haystack QA 3/3 from 57k up to 730k, coherent continuations, STOP mid-stream
