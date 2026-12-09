@@ -3693,7 +3693,7 @@ class Served : public ServeEngine {
     void batch_step(const int* slots, const int* toks, int n, int* next) override {
         // a row each, the slots where they are (a layout with 0 rows for the engine slots not decoding)
         std::vector<int> rows((size_t) n, 1), keep((size_t) n, 0);
-        batch_verify(slots, rows.data(), n, toks, next, true);
+        batch_verify(slots, rows.data(), n, toks, next, en.fold_ok);   // (no catch-up without the fold: nothing drafts here)
         batch_commit(slots, n, keep.data());
     }
     const float* batch_logits(int p) override {
@@ -3773,7 +3773,12 @@ class Served : public ServeEngine {
         lanes_init();
         pend.on = false;   // the one conversation's pending pairs (a slot's prompt read) are not caught up in a batched window
         d0 = -1;
+        // the draft layer after the window: on the cards right after it (the fold), or, where the fold cannot run (no card-to-card
+        // copies: Q4E_XCHG=host; Q4E_FOLD=0), over the kept rows in batch_commit, as the one conversation's catch-up (issue #46: the
+        // window threw "no fold here" and the engine ended as soon as two conversations decoded at once)
         fold = fold && mtp;
+        vcu = fold && !en.fold_ok;
+        fold = fold && en.fold_ok;
         vlay.assign((size_t) en.nslot, 0);
         std::vector<int> start((size_t) n, 0);
         for (int i = 0, o = 0; i < n; ++i) start[(size_t) i] = o, o += rows[i], vlay[(size_t) es[slots[i]]] = rows[i];
@@ -3790,15 +3795,9 @@ class Served : public ServeEngine {
         vfp.assign(TMAX, 0.f);
         const auto t0 = std::chrono::steady_clock::now();
         en.window_lay(vlay, tk.data(), nx.data(), true, fold ? vfmd.data() : nullptr);
-        {   // the window's ms for the plan (a graph's first launch is slower: not counted)
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            const size_t f = fold, ti = (size_t) std::min(T, TMAX), ni = (size_t) std::min(n, TMAX);
-            if (++wcnt[f][ti][ni] > 1) {
-                double& m = wms[f][ti][ni];
-                m = m > 0 ? 0.9 * m + 0.1 * ms : ms;
-                wscale[f][ni] = 0.95 * wscale[f][ni] + 0.05 * (ms / base_ms(T, n, fold));
-            }
-        }
+        vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), vT = T, vn = n;
+        if (vcu) vnx.assign(nx.begin(), nx.begin() + T);   // each row's greedy token: its pair's token in the catch-up
+        else note_ms(fold, T, n, vms);
         if (fold) vfp.assign(en.mprob.begin(), en.mprob.end());
         for (int& r : smrow) r = -1;   // the fold wrote m_out's rows: batch_commit points each slot at its row
         for (int i = 0; i < n; ++i) {
@@ -3817,6 +3816,38 @@ class Served : public ServeEngine {
             sd0[e] = vfmd[(size_t) r], sp0[e] = vfp[(size_t) r], smrow[e] = vfold ? r : -1;
         }
         en.commit_lay(vlay, kp.data());
+        if (vcu) batch_catch_up(kp);
+    }
+    // without the fold: the draft layer reads each slot's kept rows' pairs (row j's greedy token, its h, at the position after it),
+    // the rows the fold reads; a slot's last pair gives its next window's first draft. Its ms count with the window's for the plan
+    void batch_catch_up(const std::vector<int>& kp) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<int> lay(vlay.size(), 0), toks, pos(vlay.size(), 0), md(TMAX);
+        for (int e = 0, q = 0; e < (int) vlay.size(); ++e) {
+            if (vlay[(size_t) e] <= 0) continue;
+            const int r = kp[(size_t) e] + 1;
+            lay[(size_t) e] = r;
+            pos[(size_t) e] = (int) en.slot_hist(e).size() - kp[(size_t) e];   // row 0's position + 1 (the slot kept r rows)
+            toks.insert(toks.end(), vnx.begin() + lrow0[e], vnx.begin() + lrow0[e] + r);
+            en.copy_rows(&Card::m_h, q, &Card::w_res, lrow0[e], r);
+            q += r;
+        }
+        en.mtp_lay(lay, toks.data(), pos.data(), md.data());
+        for (int e = 0, q = 0; e < (int) vlay.size(); ++e) {
+            if (vlay[(size_t) e] <= 0) continue;
+            q += lay[(size_t) e];
+            sd0[e] = md[(size_t) (q - 1)], sp0[e] = en.mprob[(size_t) (q - 1)], smrow[e] = q - 1;
+        }
+        note_ms(true, vT, vn, vms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    // a window's ms for the plan (a graph's first launch is slower: not counted)
+    void note_ms(bool fold, int T, int n, double ms) {
+        const size_t f = fold, ti = (size_t) std::min(T, TMAX), ni = (size_t) std::min(n, TMAX);
+        if (++wcnt[f][ti][ni] > 1) {
+            double& m = wms[f][ti][ni];
+            m = m > 0 ? 0.9 * m + 0.1 * ms : ms;
+            wscale[f][ni] = 0.95 * wscale[f][ni] + 0.05 * (ms / base_ms(T, n, fold));
+        }
     }
     // a batched window's ms: what windows of T rows over n slots took lately (decayed, from their second on), else the windows of one
     // conversation (5 Dec, T 1 .. 16: their fold too) and 0.6 ms a slot (without the fold: 1.2 + 0.2 ms a row less), times what the
@@ -3833,6 +3864,10 @@ class Served : public ServeEngine {
         return wcnt[fold][(size_t) T][(size_t) n] > 2 && m > 0 ? m : base_ms(T, n, fold) * wscale[fold][(size_t) n];
     }
     bool vfold = false;   // the last batch_verify ran the fold
+    bool vcu = false;     // the last batch_verify wants the draft layer after it without the fold: batch_commit catches up
+    std::vector<int> vnx;   // (vcu) the last batch_verify's greedy token a row
+    double vms = 0;       // the last batch_verify's window: its ms, rows and slots
+    int vT = 0, vn = 0;
     std::vector<std::vector<double>> wms[2] = {std::vector<std::vector<double>>(TMAX + 1, std::vector<double>(TMAX + 1, 0.0)),
                                                std::vector<std::vector<double>>(TMAX + 1, std::vector<double>(TMAX + 1, 0.0))};
     std::vector<std::vector<int>> wcnt[2] = {std::vector<std::vector<int>>(TMAX + 1, std::vector<int>(TMAX + 1, 0)),
