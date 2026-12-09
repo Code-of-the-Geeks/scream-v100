@@ -445,3 +445,44 @@ decoder in cpu_experts.cpp would let FNX_CPU_EXPERTS run this file at its own nu
 - Changes in `~/llmstuff/Strata-scream-v100` (not a git repo): `third_party/llama.cpp` (new, export above), `build-vision-cuda12/` (new),
   `terminal/scream-v100-brain.json` (vision section + `--vision`), `terminal/scream-v100-brain.json.text-only.bak` (rollback copy).
   Rollback: copy the .bak over the config, `systemctl --user restart scream-v100-brain`.
+## 17. Task P: Q4E engine on edouble :8191, Dec-7 MTP blob (2026-12-09)
+
+Owner call after a same-box A/B spike: replace strata-split-2 with the Q4E engine
+(`engine-q4e/`, pure CUDA). Build for sm_70 needed zero source changes — only
+`-arch=sm_60` -> `-arch=sm_70` in `engine-q4e/build.sh` (CUDA 12.9, `g++-13`, `BENCH=1`);
+`cuobjdump` shows `arch = sm_70` on `q4e` and `pf_bench`.
+
+- Checkout: `~/llmstuff/scream-p100-q4e` (upstream `bdb2f60`; moved from `~/tmp/fc/` after the spike).
+  Engine exe `engine-q4e/build/q4e`. One-chat env per `profile/qwen4-35b-q4e-768k-one.template.json`
+  (`Q4E_KV_KEEP_TIER_MIB 1870`, `Q4E_PF_CHUNK 4096`, `Q4E_SELR 2`, ...), `--max-context 262144
+  --spec 2 --lookup 15 --batch 1 --conversation-cache-mib 0` (batch-1 parity with the split config;
+  the 768k/batch-4 template was not adopted).
+- Unit: `~/.config/systemd/user/scream-v100-q4e.service` (mirrors the brain unit), config
+  `terminal/scream-v100-q4e.json`, enabled at boot. The split brain unit/config are untouched and
+  disabled — rollback: `systemctl --user disable --now scream-v100-q4e && systemctl --user
+  enable --now scream-v100-brain`. Text-only q4e fallback kept as `terminal/scream-v100-q4e.textonly.json`.
+
+Spike A/B (box free, wall tok/s; harness: 12x400 write x3, edit py 4,388 / md 6,691 out, read 36,184 tok x2,
+unique run-ID lines so no prefix-cache hits — `cached_tokens` 0 everywhere):
+
+| workload | split | q4e | q4e + MTP blob | blob vs split |
+|---|---|---|---|---|
+| write | 177.6 | 206.5 | 217.0 | +22.2% |
+| edit | 335.1 | 416.4 | 418.8 | +25.0% |
+| read 36k | 3,899.7 | 3,701.9 | 3,710.4 | -4.9% |
+
+- `numactl --interleave=all`: +0.4/+1.0/+0.8% vs plain = noise, not adopted (matches `docs/Q4E.md:229`).
+- Read flips vs upstream P100 (q4e won read there); split's V100 prefill is ~5% faster. Write/edit win on both.
+- MTP blob: HF rev `400b9113` (Dec-7 14:07 UTC) rewrote only the `blk.40.*` draft-layer bytes
+  (`docs/Q4E.md:73-86`; `MTP/README.md`: mean accepted length 2.51 -> 3.07 at draft 3, same across UD quants).
+  Our merged GGUF (Dec-7 09:28 UTC) predates it. `Q4E_MTP_BLOB=~/llmstuff/scream-p100-q4e/mtp-blob-dec7.bin`
+  (593,886,208 B — the exact run length the loader enforces). Extracted by range from the new shard 1
+  (bytes 23421977696-24015863903): shard 1's own header has 911 tensor entries vs 912 in the merged file, so
+  `data0` differs by 64 B while the relative `blk.40` offsets are identical. Blob effect on q4e:
+  write +5.1%, edit +0.6%, read +0.2%; draft acceptance 0.798 split / 0.870 q4e / 0.855 blob; sanity
+  `17*23` -> 391 unchanged (docs: same tokens, 32/32 prompts).
+- Vision kept: `--vision` + vision block (`strata-vision` from `build-vision-cuda12`, `mmproj-BF16.gguf`,
+  P1000 `cuda_device 2`). E2E: red/green/white test PNG -> "red left half, a green right half, and a small
+  white square in the lower-left corner" (0.71 s). Text sanity after the vision restart: 391.
+- Bench harness, fixtures and the drift analysis live in genz840 `~/.hermes/cache/scratch/q4e-spike` +
+  `q4e-diff` (scratch, prunable) — archiving into `docs/v100/` is an open offer, not done yet.
