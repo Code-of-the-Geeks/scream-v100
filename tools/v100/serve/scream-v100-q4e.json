@@ -1,0 +1,49 @@
+{
+  "tokenizer": "/home/cotg/llmstuff/Strata-scream-v100/prep/tokenizer",
+  "model_name": "qwen4-35b-a3b",
+  "aliases": ["q4e"],
+  "family": "qwen4",
+  "host": "100.64.0.11",
+  "port": 8191,
+  "lib_dirs": [],
+  "exe": "/home/cotg/llmstuff/scream-p100-q4e/engine-q4e/build/q4e",
+  "cwd": "/home/cotg/llmstuff/scream-p100-q4e/engine-q4e",
+  "log": "/home/cotg/llmstuff/scream-p100-q4e/logs/q4e-brain.log",
+  "args": [
+    "--native",
+    "/mnt/nvme/modelstore/llm/qwen4-35b-a3b-udxl/Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+    "--mtp",
+    "nextn",
+    "--draft-vocab",
+    "/home/cotg/llmstuff/scream-p100-q4e/engine/data/draft_vocab_sl.bin",
+    "--max-context",
+    "262144",
+    "--spec",
+    "2",
+    "--lookup",
+    "15",
+    "--conversation-cache-mib",
+    "0",
+    "--batch",
+    "1",
+    "--vision"
+  ],
+  "env": {
+    "Q4E_KV_KEEP_TIER_MIB": "1870",
+    "Q4E_KV_MIN_CACHE": "20480",
+    "Q4E_PF_HCSPLIT": "1",
+    "Q4E_PF_TSKIP": "1",
+    "Q4E_PF_GDNSIDE": "2",
+    "Q4E_PF_CHUNK": "4096",
+    "Q4E_SELR": "2",
+    "Q4E_MTP_BLOB": "/home/cotg/llmstuff/scream-p100-q4e/mtp-blob-dec7.bin"
+  },
+  "vision": {
+    "exe": "/home/cotg/llmstuff/Strata-scream-v100/build-vision-cuda12/bin/strata-vision",
+    "mmproj": "/mnt/nvme/modelstore/llm/qwen4-35b-a3b-udxl/mmproj-BF16.gguf",
+    "model": "/mnt/nvme/modelstore/llm/qwen4-35b-a3b-udxl/Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+    "gpu": true,
+    "max_tokens": 1024,
+    "cuda_device": 2
+  }
+}
