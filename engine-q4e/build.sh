@@ -20,7 +20,7 @@ say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/
 
 B=$HERE/build
 mkdir -p "$B"
-NV=("$NVCC" -O3 -std=c++17 -arch=sm_60 -ccbin "$HOSTCXX" -diag-suppress 177)
+NV=("$NVCC" -O3 -std=c++17 -arch=sm_70 -ccbin "$HOSTCXX" -diag-suppress 177)
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!
