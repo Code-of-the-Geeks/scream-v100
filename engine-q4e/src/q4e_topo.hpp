@@ -1,7 +1,7 @@
 // q4e_topo.hpp: the exchange's topology for nc cards (2 .. NCMAX), plain C++ for the host and the kernels alike: which legs go card
 // to card, where each card's partials are published and where every card reads the others', and the card-order rules that give
-// every card the same bits (the sum (p0 + p1) + p2 .., the argmax's strict > from card 0 up). Tested on the CPU by
-// engine-q4e/serve/test_topo.sh.
+// every card the same bits (the sum (p0 + p1) + p2 .., the argmax's strict > from card 0 up); the fold's words and the chunked
+// reader's moves over the same legs. Tested on the CPU by engine-q4e/serve/test_topo.sh and serve/test_rd.sh.
 //
 // Host legs: one mapped block, [slot 0 | slot 1 | .. | slot nc-1 | flag 0 | .. | flag nc-1], slots of sb bytes, flags on 128 bytes
 // each from nc sb on; a card publishes once into its own slot and every host peer reads it there. The 8-byte words: [words 0 | ..
@@ -57,6 +57,11 @@ Q4E_HD float card_sum(int nc, F part) {
     for (int j = 1; j < NCMAX; ++j)
         if (j < nc) s += part(j);
     return s;
+}
+// one step of the fold's pick on the card: card j's (value v, index i) onto the best (bv, bi) of cards 0 .. j-1, a strict > (ties and
+// NaNs stay with the lowest card, as card_argmax)
+Q4E_HD void card_pick(int j, float v, int i, float& bv, int& bi) {
+    if (j == 0 || v > bv) bv = v, bi = i;
 }
 // the card whose value is largest, scanning from card 0 up with a strict >: ties (and NaNs) stay with the lowest card (the host's merges)
 template <class F>
@@ -138,7 +143,7 @@ inline size_t host_flag(int nc, int c, size_t sb) { return (size_t) nc * sb + (s
 inline size_t host8_bytes(int nc, size_t s8) { return (size_t) nc * s8; }
 inline size_t host8_slot(int c, size_t s8) { return (size_t) c * s8; }
 // a card-to-card receive region: card j's place in card c's (j != c)
-inline int recv_rank(int c, int j) { return j < c ? j : j - 1; }
+Q4E_HD int recv_rank(int c, int j) { return j < c ? j : j - 1; }
 inline size_t recv_bytes(int nc, size_t sb) { return (size_t) (nc - 1) * sb; }
 inline size_t recv_flag_bytes(int nc) { return (size_t) 128 * (nc - 1); }
 
@@ -184,5 +189,77 @@ inline CardPlan plan(const Topo& t, int c, size_t sb, size_t s8) {
     return p;
 }
 
+// the fold's 8-byte words (k_fold_tok): a ring of xr slots of tmax rows, two words a row ((value, index), tagged), one such ring a
+// source card; placed as the exchange's words (plan with s8 = fold_bytes: host slots, or a card's receive region in its memory)
+inline size_t fold_bytes(int xr, int tmax) { return (size_t) xr * tmax * 2 * 8; }
+// row t's first word of fold k in a source's ring (the index the second word after it)
+Q4E_HD size_t fold_at(unsigned k, int t, int xr, int tmax) { return (size_t) (k % xr) * tmax * 2 + 2 * t; }
+
+// the chunked reader (q4e_pf_read.cuh): a half of T rows moves between the cards over every leg as the exchange does, card to card
+// (cudaMemcpyPeerAsync) on the card-to-card legs only; over a host leg the source card copies its rows into page-locked host memory
+// (its stage, the rows at their own offsets) and every host peer copies them from there. The rows' bits never change on the way
+namespace rd {
+
+// Q4E_PF_HCSPLIT: card c owns rows own0 .. own0 + ownn of a half of T rows (in card order, the same share each but the rounding)
+inline int own0(int nc, int c, int T) { return (int) ((long long) c * T / nc); }
+inline int ownn(int nc, int c, int T) { return own0(nc, c + 1, T) - own0(nc, c, T); }
+
+// what moves: ALL (send) every card's partial sums of the half to every other card, into its receive buffer at recv_rank; OWN
+// (send_own) the partial sums of card d's own rows to d; ROWS (mix_own, res_own) card s's own rows to every other card, at the same
+// rows of the same buffer; SEL (share_sel) half h's selection lists, rows 0 .. T, from card h (the card that makes them) to every
+// other card
+enum Kind { ALL, OWN, ROWS, SEL };
+struct Pub {    // card s stages rows r0 .. r0 + n in host memory
+    int s, r0, n;
+};
+struct Pull {   // card d's rows r0 .. r0 + n from card s: card to card (peer) or from s's stage; rank: d's receive buffer (-1: the buffer itself)
+    int d, s, r0, n, rank;
+    bool peer;
+};
+struct Plan {
+    int npub = 0, npull = 0;
+    Pub pub[NCMAX * NCMAX];
+    Pull pull[NCMAX * NCMAX];
+};
+// card c's full sum of element i (k_pf_add): its own partial, every other card's from its receive buffer at recv_rank(c, j) x stride,
+// in card order
+Q4E_HD float pf_sum(const float* mine, const float* recv, size_t stride, int nc, int c, size_t i) {
+    return card_sum(nc, [&](int j) { return j == c ? mine[i] : recv[(size_t) recv_rank(c, j) * stride + i]; });
+}
+// the card that makes half h's selection (split_sel)
+inline bool sel_maker(int c, int h) { return c == h; }
+inline Plan plan(const Topo& t, Kind k, int T, int h = 0) {
+    Plan p;
+    auto pub = [&](int s, int r0, int n) {
+        if (n > 0) p.pub[p.npub++] = {s, r0, n};
+    };
+    auto rows_of = [&](int d, int s, int& r0, int& n) {
+        if (k == OWN) r0 = own0(t.nc, d, T), n = ownn(t.nc, d, T);
+        else if (k == ROWS) r0 = own0(t.nc, s, T), n = ownn(t.nc, s, T);
+        else r0 = 0, n = T;
+    };
+    for (int s = 0; s < t.nc; ++s) {   // the stages first: a pull from a stage waits for its copy
+        if (k == SEL && !sel_maker(s, h)) continue;
+        if (k == OWN) {
+            for (int d = 0; d < t.nc; ++d)
+                if (d != s && !t.leg_p2p(d, s)) pub(s, own0(t.nc, d, T), ownn(t.nc, d, T));
+        } else if (t.any_host(s)) {
+            int r0, n;
+            rows_of(-1, s, r0, n);
+            pub(s, r0, n);
+        }
+    }
+    for (int d = 0; d < t.nc; ++d)
+        for (int s = 0; s < t.nc; ++s) {
+            if (s == d || (k == SEL && !sel_maker(s, h))) continue;
+            int r0, n;
+            rows_of(d, s, r0, n);
+            if (n <= 0) continue;
+            p.pull[p.npull++] = {d, s, r0, n, k == ALL || k == OWN ? recv_rank(d, s) : -1, t.leg_p2p(d, s)};
+        }
+    return p;
+}
+
+}  // namespace rd
 }  // namespace topo
 }  // namespace q4e
