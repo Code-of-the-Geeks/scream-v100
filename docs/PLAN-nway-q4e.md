@@ -83,7 +83,7 @@ requires whole blocks (q4e.cu:103, verified); expert down is column-split `c*FFH
 N=4 fails too (128 columns).** Uneven splits fail the same whole-block check. Options:
 
 - **0a — MoE split for N>2:** (i) expert-parallel: assign whole experts to cards (route/gather/down per
-  expert) — the natural N>2 design, dominant LOC (P2b estimate 1000-2500+, very high risk); (ii) re-quantize
+  expert) — the natural N>2 design, dominant LOC (P2b estimate 1000-2500+, very high risk). SPIKE 12-16: block-legal at file level (E is ne2; super-blocks run along ne0 and never cross expert boundaries) — the quant obstacle is gone, the routing/gather work remains; (ii) re-quantize
   the GGUF with smaller super-blocks — touches the model file, rejected as presumptive; (iii) abandon N>2
   MoE: MoE stays on the 2-card pair, GPU3 gets non-MoE duty (sidecar/utility) — i.e. no 3-way serving.
 - **0b — KV-head policy:** attention has 2 KV heads (one per card at N=2). Over 3 cards: replicate, or run
@@ -97,7 +97,7 @@ N=4 fails too (128 columns).** Uneven splits fail the same whole-block check. Op
 
 | pkt | goal | est. LOC | risk | gate | status |
 |---|---|---|---|---|---|
-| Decision 0 | owner ruling on 0a-0e | 0 | blocking | ruling recorded here | OPEN (owner) |
+| Decision 0 | owner ruling on 0a-0e | 0 | blocking | ruling recorded here | EVIDENCE COMPLETE 12-16 (RESULTS-decision0-spike-2026-12-16.md): expert-parallel block-legal at file level; KV replication policy; fan-in +30-43%/exchange, system est ~215-220 t/s > G2 gate. AWAITING OWNER RULING |
 | P0 | audit: dataflow, clamp, inventory, mock coverage, build recipe, estimates | — | — | NWAY-AUDIT.md on disk; anchors spot-verified 12-16 | DONE (2 sessions; canonical = NWAY-AUDIT.md; session-b corroborates independently) |
 | P1 | exchange core: N container, setup_exchange N-way host layout, ~12 exchange kernels with N-1 sources + card-order sums, host merges, fan-out memcpys; extract topology/shard math into a CPU-testable header with golden N=2 pointer check + bit-order check (audit §7) | 450-650 | high | lands at N=2 BIT-IDENTICAL as refactor gate; build + mock + N=2/3/4 indexing tests | OPEN — held for Decision 0 + owner ack |
 | P2 | parsing + card-count gate: cudaGetDeviceCount, hard error != 2, --layer-split value rejected not swallowed | 40-80 | low | worktree build clean; mock + protocol tests pass; prod untouched | IN PROGRESS (dispatched 12-16) |
@@ -133,7 +133,7 @@ Risk ranking: P2b ≫ P1 > P3 > P4 > P2 (audit §9).
 
 ## 9. Open questions for the owner
 
-- **Q0 = Decision 0** (§5): MoE split strategy, KV-head policy, GDN heads, vocab. Blocking for P1-N3/P2b.
+- **Q0 = Decision 0** (§5): MoE split strategy, KV-head policy, GDN heads, vocab. Blocking for P1-N3/P2b. Evidence spike 12-16 (RESULTS-decision0-spike-2026-12-16.md): expert-parallel legal at file level (E=256 is ne2, super-blocks never cross expert boundaries); PLE+token_embd 11.0 GiB host-resident (q4e.cu:255/942-945) -> per-card VRAM 11.37 -> ~8.1 GiB at N=3; KV-head replication is the only legal policy (cache 2x/card; on-card positions 63k -> ~90k Q4 / ~66k Q8-class); hc family needs replication (+0.23 GiB/card); uneven head/vocab splits legal; fan-in microbench +30-43% per exchange (system est ~215-220 t/s > G2 193).
 - **Q1.** N ceiling: arbitrary N (vector) or fixed max (e.g. 4)? Interacts with 0a/0c.
 - **Q2.** If P5 G2 fails: kill 3-way serving, or keep capacity-only mode at measured speed?
 - **Q3.** Upstream: keep changes on the branch, or prepare a contribution?
