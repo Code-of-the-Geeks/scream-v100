@@ -329,11 +329,10 @@ struct Card {
     int* rtab = nullptr;           // slot 0's rotary table with an image (q4e_win.cuh RotTab; --vision: MAXPOS x 3 ints)
     unsigned* cnt = nullptr;       // this card's exchange count
     float* am = nullptr;           // its half's argmax: value, index (as float bits)
-    float* x_slot = nullptr;       // where its partials go (host: mapped; p2p: in the other card)
-    volatile unsigned* x_flag = nullptr;
-    float* r_slot = nullptr;       // where the other card's land, as this card reads them
-    volatile unsigned* r_flag = nullptr;
-    unsigned long long *x_slot8 = nullptr, *r_slot8 = nullptr;   // the 8-byte words' slots (mapped host memory)
+    XPut xo{};                     // where its partials and counters go (q4e_topo.hpp: its host slot, its card-to-card peers' regions)
+    XGet xi{};                     // where every other card's are read, by card index
+    XPut8 xo8{};                   // the same for the 8-byte words
+    XGet8 xi8{};
     long long* xt = nullptr;        // Q4E_XT=1: k_w_xchg8's cycle stamps a exchange (put, the wait, the kernel)
     cudaGraphExec_t gexec = nullptr;
     // the window (up to TMAX tokens): d_T its size; buffers [t][...]
@@ -937,7 +936,9 @@ struct Reader;   // q4e_pf_read.cuh: a prompt but its last token in chunks
 }
 struct Engine {
     GgufMin g;
-    Card k[2];
+    int nc = 2;            // the cards
+    std::vector<Card> k;   // card c on CUDA ordinal c of the visible ones
+    topo::Topo legs;       // which legs go card to card (Q4E_XCHG; setup_exchange)
     const GTensor* tok_embd;
     const GTensor* ple_tab;
     const uint8_t *tok_data = nullptr, *ple_data = nullptr;   // the two tables' bytes (own memory, or the mapping)
@@ -970,6 +971,8 @@ struct Engine {
         int visible = 0;
         CK(cudaGetDeviceCount(&visible));
         check_card_count(visible);   // k[0], k[1] on CUDA ordinals 0 and 1: any other count is an error, not a silent pick
+        nc = visible;
+        k.resize((size_t) nc);
         tok_embd = &g.t("token_embd.weight");
         ple_tab = &g.t("per_layer_token_embd.weight");
         tok_data = tok_embd->data;
@@ -986,10 +989,6 @@ struct Engine {
         ple_voc = g.ua("qwen4exp.ple.head_vocab_sizes");
         ple_eos = (int) g.i("qwen4exp.ple.eos_token_id");
         if (g.has("qwen4exp.ple.image_token_id")) ple_image = (int) g.i("qwen4exp.ple.image_token_id");
-        const char* xm = std::getenv("Q4E_XCHG");
-        // card to card by default (5 Dec: 8-byte words, the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); Q4E_XCHG=host:
-        // through page-locked host memory
-        p2p = !(xm && std::string(xm) == "host");
         const char* gm = std::getenv("Q4E_GRAPH");
         use_graph = !(gm && std::string(gm) == "0");
         const char* pm = std::getenv("Q4E_PROF");
@@ -999,7 +998,7 @@ struct Engine {
         // Q4E_PROF runs the windows' parts in turn, QSA's selection as in the long graphs: any depth (6 Dec); step() stays dense
         if (MAXPOS > DENSE_MAX && ((!use_graph && !g_prof.on) || off("attn3")))
             throw std::runtime_error("q4e: without graphs or with Q4E_OFF=attn3 the context is at most " + std::to_string(DENSE_MAX));
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             k[c].c = c;
             k[c].dev = c;
             load_card(k[c], g);
@@ -1015,11 +1014,12 @@ struct Engine {
         }
         setup_exchange();
         alloc_kv();
-        std::fprintf(stderr, "q4e: exchange through %s, %s\n", p2p ? "card to card (p2p)" : "page-locked host memory",
+        std::fprintf(stderr, "q4e: %d cards, exchange through %s, %s\n", nc,
+                     p2p ? "card to card (p2p)" : legs.some_p2p() ? "host memory, card to card on the Q4E_XCHG legs" : "page-locked host memory",
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
         // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold)
         const char* fv = std::getenv("Q4E_FOLD");
-        if (p2p && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
+        if (p2p && nc == 2 && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -1176,70 +1176,79 @@ struct Engine {
         if (kc.mtp.attn) v.push_back(&kc.mtp);
         return v;
     }
+    // the exchange's places (q4e_topo.hpp): Q4E_XCHG names the legs that go card to card (the owner's setting a deployment; 5 Dec, the
+    // pair over NVLink: 8-byte words, the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); every other leg goes through
+    // page-locked host memory (the same bits)
     void setup_exchange() {
         const size_t sb = (size_t) XR * TMAX * N * 4;   // a window's partials (the single-token kernels use the first N of a slot)
-        if (p2p) {   // card to card only where each card can reach the other's memory; else through host memory (the same bits)
-            int a = 0, b = 0;
-            CK(cudaDeviceCanAccessPeer(&a, k[0].dev, k[1].dev));
-            CK(cudaDeviceCanAccessPeer(&b, k[1].dev, k[0].dev));
-            if (!a || !b) {
-                p2p = false;
-                std::fprintf(stderr, "q4e: the cards cannot reach each other's memory (no P2P): exchanges through host memory\n");
-            }
-        }
-        if (!p2p) {
-            // one mapped block: card 0's slots, card 1's slots, the two counters (each on its own 128 bytes)
-            uint8_t* h;
-            CK(cudaHostAlloc((void**) &h, 2 * sb + 256, cudaHostAllocMapped | cudaHostAllocPortable));
-            std::memset(h, 0, 2 * sb + 256);
-            {   // the 8-byte words' slots: card 0's, card 1's
-                const size_t s8 = (size_t) XR * TMAX * N * 8;
-                uint8_t* h8;
-                CK(cudaHostAlloc((void**) &h8, 2 * s8, cudaHostAllocMapped | cudaHostAllocPortable));
-                std::memset(h8, 0, 2 * s8);
-                for (int c = 0; c < 2; ++c) {
-                    CK(cudaSetDevice(k[c].dev));
-                    uint8_t* dp8;
-                    CK(cudaHostGetDevicePointer((void**) &dp8, h8, 0));
-                    k[c].x_slot8 = (unsigned long long*) (dp8 + c * s8);
-                    k[c].r_slot8 = (unsigned long long*) (dp8 + (1 - c) * s8);
+        const size_t s8 = (size_t) XR * TMAX * N * 8;   // its 8-byte words
+        std::string err;
+        if (!topo::parse_legs(std::getenv("Q4E_XCHG"), nc, legs, err)) throw std::runtime_error("q4e: " + err);
+        for (int a = 0; a < nc; ++a)
+            for (int b = a + 1; b < nc; ++b) {
+                if (!legs.leg_p2p(a, b)) continue;
+                int x = 0, y = 0;   // card to card only where each card can reach the other's memory
+                CK(cudaDeviceCanAccessPeer(&x, k[a].dev, k[b].dev));
+                CK(cudaDeviceCanAccessPeer(&y, k[b].dev, k[a].dev));
+                if (!x || !y) {
+                    legs.p2p[a][b] = legs.p2p[b][a] = false;
+                    std::fprintf(stderr, "q4e: cards %d and %d cannot reach each other's memory (no P2P): that leg through host memory\n", a, b);
                 }
             }
-            for (int c = 0; c < 2; ++c) {
+        p2p = legs.all_p2p();
+        uint8_t *dh[NCMAX] = {}, *dh8[NCMAX] = {};   // the host blocks as card c maps them
+        bool host = false;
+        for (int c = 0; c < nc; ++c) host |= legs.any_host(c);
+        if (host) {
+            // one mapped block: every card's slots, then the counters (each on its own 128 bytes); the 8-byte words' slots in another
+            uint8_t *h, *h8;
+            CK(cudaHostAlloc((void**) &h, topo::host_bytes(nc, sb), cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(h, 0, topo::host_bytes(nc, sb));
+            CK(cudaHostAlloc((void**) &h8, topo::host8_bytes(nc, s8), cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(h8, 0, topo::host8_bytes(nc, s8));
+            for (int c = 0; c < nc; ++c) {
                 CK(cudaSetDevice(k[c].dev));
-                uint8_t* dp;
-                CK(cudaHostGetDevicePointer((void**) &dp, h, 0));
-                k[c].x_slot = (float*) (dp + c * sb);
-                k[c].x_flag = (volatile unsigned*) (dp + 2 * sb + 128 * c);
-                k[c].r_slot = (float*) (dp + (1 - c) * sb);
-                k[c].r_flag = (volatile unsigned*) (dp + 2 * sb + 128 * (1 - c));
+                CK(cudaHostGetDevicePointer((void**) &dh[c], h, 0));
+                CK(cudaHostGetDevicePointer((void**) &dh8[c], h8, 0));
             }
-            return;
         }
-        // p2p: each card's receive slots and counter in its own memory; the other card writes there (and the 8-byte words' slots)
-        float* rs[2];
-        unsigned* rf[2];
-        unsigned long long* r8[2];
-        for (int c = 0; c < 2; ++c) {
+        // card to card: each card's receive region (a slot, a counter, a words' slot for every other card) in its own memory
+        uint8_t *rs[NCMAX] = {}, *rf[NCMAX] = {}, *r8[NCMAX] = {};
+        for (int c = 0; c < nc; ++c) {
+            if (!legs.any_p2p(c)) continue;
             CK(cudaSetDevice(k[c].dev));
-            CK(cudaDeviceEnablePeerAccess(k[1 - c].dev, 0));
-            CK(cudaMalloc(&rs[c], sb));
-            CK(cudaMalloc(&rf[c], 128));
-            CK(cudaMemset(rf[c], 0, 128));
-            CK(cudaMalloc(&r8[c], (size_t) XR * TMAX * N * 8));
-            CK(cudaMemset(r8[c], 0, (size_t) XR * TMAX * N * 8));
+            for (int j = 0; j < nc; ++j)
+                if (legs.leg_p2p(c, j)) CK(cudaDeviceEnablePeerAccess(k[j].dev, 0));
+            CK(cudaMalloc(&rs[c], topo::recv_bytes(nc, sb)));
+            CK(cudaMalloc(&rf[c], topo::recv_flag_bytes(nc)));
+            CK(cudaMemset(rf[c], 0, topo::recv_flag_bytes(nc)));
+            CK(cudaMalloc(&r8[c], topo::recv_bytes(nc, s8)));
+            CK(cudaMemset(r8[c], 0, topo::recv_bytes(nc, s8)));
         }
-        for (int c = 0; c < 2; ++c) {
-            k[c].x_slot8 = r8[1 - c];
-            k[c].r_slot8 = r8[c];
+        auto at = [&](const topo::Ref& r, int c, uint8_t* const* host_base, uint8_t* const* recv) {
+            return (r.card < 0 ? host_base[c] : recv[r.card]) + r.off;
+        };
+        for (int c = 0; c < nc; ++c) {
+            const topo::CardPlan pl = topo::plan(legs, c, sb, s8);
+            Card& kc = k[c];
+            kc.xo = {}, kc.xi = {}, kc.xo8 = {}, kc.xi8 = {};
+            kc.xo.n = kc.xo8.n = pl.nput;
+            for (int d = 0; d < pl.nput; ++d) {
+                kc.xo.slot[d] = (float*) at(pl.put[d], c, dh, rs);
+                kc.xo.flag[d] = (volatile unsigned*) at(pl.putf[d], c, dh, rf);
+                kc.xo8.slot[d] = (unsigned long long*) at(pl.put8[d], c, dh8, r8);
+            }
+            kc.xi.nc = kc.xi8.nc = nc;
+            kc.xi.c = kc.xi8.c = c;
+            for (int j = 0; j < nc; ++j) {
+                if (j == c) continue;
+                kc.xi.slot[j] = (const float*) at(pl.get[j], c, dh, rs);
+                kc.xi.flag[j] = (volatile unsigned*) at(pl.getf[j], c, dh, rf);
+                kc.xi8.slot[j] = (const unsigned long long*) at(pl.get8[j], c, dh8, r8);
+            }
         }
-        for (int c = 0; c < 2; ++c) {
-            k[c].x_slot = rs[1 - c];
-            k[c].x_flag = rf[1 - c];
-            k[c].r_slot = rs[c];
-            k[c].r_flag = rf[c];
-            k[c].f_peer = k[1 - c].f_own;   // the fold's argmax rows go straight to the other card
-        }
+        if (p2p && nc == 2)
+            for (int c = 0; c < 2; ++c) k[c].f_peer = k[1 - c].f_own;   // the fold's argmax rows go straight to the other card
     }
 
     // a checkpoint of the recurrent states (GDN S and conv, PLE's history) after ck_pos tokens: a request that repeats or extends
@@ -1277,7 +1286,7 @@ struct Engine {
     // (~33 MB a card), so a request that shares only the start of a long conversation reads on from the last one before it differs
     struct HostCkpt {
         int pos = 0;
-        float* h[2] = {};
+        float* h[NCMAX] = {};
     };
     std::vector<HostCkpt> hck;
     static int ckp_every() {
@@ -1288,7 +1297,7 @@ struct Engine {
     void save_hckpt() {
         HostCkpt c;
         c.pos = (int) hist.size();
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < nc; ++i) {
             Card& kc = k[i];
             CK(cudaSetDevice(kc.dev));
             size_t n = 0;
@@ -1303,7 +1312,8 @@ struct Engine {
         if (hck.empty() || hck.back().pos <= p) return;
         sync();
         while (!hck.empty() && hck.back().pos > p) {
-            for (float* h : hck.back().h) CK(cudaFreeHost(h));
+            for (float* h : hck.back().h)
+                if (h) CK(cudaFreeHost(h));
             hck.pop_back();
         }
     }
@@ -1316,7 +1326,7 @@ struct Engine {
         if (best < 0) return -1;
         if (kv_tier && !kv_ident()) kv_reident(best);   // a shorter conversation goes on: the identity back if it fits the cache
         if (hb) {
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < nc; ++i) {
                 Card& kc = k[i];
                 CK(cudaSetDevice(kc.dev));
                 each_state(kc, [&](float* st, size_t o, size_t m) { CK(cudaMemcpyAsync(st, hb->h[i] + o, m * 4, cudaMemcpyHostToDevice, kc.st)); });
@@ -1366,10 +1376,10 @@ struct Engine {
         if (kv_tier && !kv_ident()) kv_reident(0);
     }
 
-    // this card's partial sum -> card 0's + card 1's in full
+    // this card's partial sum -> every card's in card order in full
     static void exchange(const Card& kc) {
-        k_put<<<1, 256, 0, kc.st>>>(kc.part, kc.x_slot, kc.x_flag, kc.cnt);
-        k_get<<<1, 1024, 0, kc.st>>>(kc.part, kc.r_slot, kc.r_flag, kc.cnt, kc.full, kc.c);
+        k_put<<<1, 256, 0, kc.st>>>(kc.part, kc.xo, kc.cnt);
+        k_get<<<1, 1024, 0, kc.st>>>(kc.part, kc.xi, kc.cnt, kc.full);
     }
 
     // a hyper-connection mixer: res -> xn, mixed (and the inject logits in li[LR..LR+HC) when di has them)
@@ -1702,8 +1712,8 @@ struct Engine {
             CK(cudaMemcpyAsync(kc.w_full, kc.w_part, (size_t) TMAX * N * 4, cudaMemcpyDeviceToDevice, kc.st));
             return;
         }
-        k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot, kc.x_flag, kc.cnt, kc.d_T);
-        k_w_get<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.r_slot, kc.r_flag, kc.cnt, kc.w_full, kc.c, kc.d_T);
+        k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo, kc.cnt, kc.d_T);
+        k_w_get<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xi, kc.cnt, kc.w_full, kc.d_T);
     }
     // the exchange, then res += out 2 sigmoid(inject) and the sums of squares (k_w_getc in the exact-T graphs)
     // the small graphs: a weight range prefetched into L2 on the second stream from here on (Q4E_ON=l2 turns it on); joined at
@@ -1725,21 +1735,21 @@ struct Engine {
     static void w_exchange_combine(const Card& kc, const Mat* next = nullptr, bool mixer_next = false) {
         static const bool none = [] { const char* e = std::getenv("Q4E_NOXCHG"); return e && std::string(e) == "1"; }();
         if (s_T && s_T <= TG && !none && !skip("combine") && on("getc1")) {   // Q4E_ON=getc1: k_w_put + k_w_getc1 (one block; slower, 4 Dec)
-            k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot, kc.x_flag, kc.cnt, kc.d_T);
+            k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo, kc.cnt, kc.d_T);
             with_T([&](auto tt) {
                 constexpr int T = decltype(tt)::value;
-                if constexpr (T <= TG) k_w_getc1<T><<<1, 1024, 0, kc.st>>>(kc.w_part, kc.r_slot, kc.r_flag, kc.cnt, kc.c, kc.w_res, kc.w_li, kc.w_sqp);
+                if constexpr (T <= TG) k_w_getc1<T><<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xi, kc.cnt, kc.w_res, kc.w_li, kc.w_sqp);
             });
             return;
         }
         if (s_T && !none && !skip("combine") && on("getc")) {   // Q4E_ON=getc: k_w_getc (D / 256 x T blocks, slower: 4 Dec)
-            k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot, kc.x_flag, kc.cnt, kc.d_T);
-            k_w_getc<<<dim3(D / 256, s_T), 256, 0, kc.st>>>(kc.w_part, kc.r_slot, kc.r_flag, kc.cnt, kc.d_gcnt, kc.c, kc.w_res, kc.w_li, kc.w_sqp);
+            k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo, kc.cnt, kc.d_T);
+            k_w_getc<<<dim3(D / 256, s_T), 256, 0, kc.st>>>(kc.w_part, kc.xi, kc.cnt, kc.d_gcnt, kc.w_res, kc.w_li, kc.w_sqp);
             return;
         }
         if (none) {
             w_exchange(kc);
-        } else if (kc.x_slot8 && s_T >= 1 && s_T <= 3 && !off("xw8")) {
+        } else if (kc.xo8.n && s_T >= 1 && s_T <= 3 && !off("xw8")) {
             // 8-byte words in the windows of 1..3 (4 Dec: T = 1 9.04 against 9.24 ms, T = 3 13.95 / 14.07, T = 5 20.73 / 20.50);
             // Q4E_OFF=xw8: the flag and the fence everywhere
             if (next) l2_side(kc, next->q8, (size_t) next->nrows * next->ncols);
@@ -1747,23 +1757,23 @@ struct Engine {
             // the exchange and the combine in one kernel at T 1 (5 Dec, the same bits: T 1 8.48-8.55 against 8.64-8.66 ms; at T 2 / 3 one
             // block makes the combine too slowly: +0.17 / +0.64 ms); Q4E_OFF=xc: k_w_xchg8 + k_w_combine
             if (s_T == 1 && !off("xone") && !off("xc") && !skip("combine") && !cb_next) {
-                k_w_xchg8c<1><<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot8, kc.r_slot8, kc.cnt, kc.c, kc.w_res, kc.w_li, kc.w_sqp);
+                k_w_xchg8c<1><<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo8, kc.xi8, kc.cnt, kc.w_res, kc.w_li, kc.w_sqp);
                 mark(kc, "w_xchg");
                 return;
             }
             if (!off("xone")) {   // put and get in one kernel (Q4E_OFF=xone: two)
-                k_w_xchg8<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot8, kc.r_slot8, kc.cnt, kc.w_full, kc.c, kc.d_T, kc.xt);
+                k_w_xchg8<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo8, kc.xi8, kc.cnt, kc.w_full, kc.d_T, kc.xt);
             } else {
-                k_w_put8<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot8, kc.cnt, kc.d_T);
-                k_w_get8<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.r_slot8, kc.cnt, kc.w_full, kc.c, kc.d_T);
+                k_w_put8<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo8, kc.cnt, kc.d_T);
+                k_w_get8<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xi8, kc.cnt, kc.w_full, kc.d_T);
             }
         } else if (s_T && !off("xone")) {
             if (next) l2_side(kc, next->q8, (size_t) next->nrows * next->ncols);
-            k_w_xchg<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot, kc.x_flag, kc.r_slot, kc.r_flag, kc.cnt, kc.w_full, kc.c, kc.d_T);
+            k_w_xchg<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo, kc.xi, kc.cnt, kc.w_full, kc.d_T);
         } else {
-            k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.x_slot, kc.x_flag, kc.cnt, kc.d_T);
+            k_w_put<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xo, kc.cnt, kc.d_T);
             if (next) l2_side(kc, next->q8, (size_t) next->nrows * next->ncols);   // the next mixer's di, while k_w_get waits
-            k_w_get<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.r_slot, kc.r_flag, kc.cnt, kc.w_full, kc.c, kc.d_T);
+            k_w_get<<<1, 1024, 0, kc.st>>>(kc.w_part, kc.xi, kc.cnt, kc.w_full, kc.d_T);
         }
         mark(kc, "w_xchg");
         // Q4E_ON=cb: the combine inside the next mixer (k_hcA / k_hcB <CB>, the same bits; 4 Dec: slower, every k_hcA block makes
@@ -2595,12 +2605,12 @@ struct Engine {
     struct Parked {
         std::vector<int> toks;
         std::vector<Image> geo;   // its pictures (no rows)
-        uint8_t* h[2] = {};
+        uint8_t* h[NCMAX] = {};
         size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
         long used = 0;               // the last park or bring back (the oldest goes first)
     };
     std::vector<Parked> park;
-    uint8_t* park_pool[2] = {};
+    uint8_t* park_pool[NCMAX] = {};
     size_t park_used = 0;
     long park_clock = 0;
     static size_t park_cap() {
@@ -2805,9 +2815,9 @@ struct Engine {
         const int T = lay_tab(*k[0].h_mt, lay, pos.data());
         lay_tab(*k[0].h_mtm, lay, mpos.data());
         if (T < 1) throw std::runtime_error("q4e: an empty multi window");
-        std::memcpy(k[1].h_wemb, k[0].h_wemb, (size_t) T * N * 4);
-        std::memcpy(k[1].h_wple, k[0].h_wple, (size_t) T * N * 4);
-        *k[1].h_mt = *k[0].h_mt, *k[1].h_mtm = *k[0].h_mtm;
+        fan_out(&Card::h_wemb, (size_t) T * N);
+        fan_out(&Card::h_wple, (size_t) T * N);
+        for (int c = 1; c < nc; ++c) *k[c].h_mt = *k[0].h_mt, *k[c].h_mtm = *k[0].h_mtm;
         const bool fold = fold_md != nullptr;
         if (fold && (!fold_ok || !k[0].mtmex[T])) throw std::runtime_error("q4e: no fold here");
         for (auto& kc : k) {
@@ -2847,17 +2857,11 @@ struct Engine {
             CK(cudaStreamSynchronize(kc.st));
         }
         CK(cudaSetDevice(k[0].dev));
-        for (int t = 0; t < T; ++t) {
-            const float v0 = k[0].h_wam[2 * t], v1 = k[1].h_wam[2 * t];
-            int i0, i1;
-            std::memcpy(&i0, &k[0].h_wam[2 * t + 1], 4);
-            std::memcpy(&i1, &k[1].h_wam[2 * t + 1], 4);
-            next[t] = v1 > v0 ? i1 : i0;
-        }
+        for (int t = 0; t < T; ++t) next[t] = merge_tok(&Card::h_wam, 2 * t);
         if (fold) {
             mprob.resize(TMAX);
             for (int t = 0; t < T; ++t) {
-                if (k[0].h_ftok[t] != next[t] || k[1].h_ftok[t] != next[t])
+                if (std::any_of(k.begin(), k.end(), [&](const Card& kc) { return kc.h_ftok[t] != next[t]; }))
                     throw std::runtime_error("q4e: the fold's token of row " + std::to_string(t) + " is not the window's");
                 fold_md[t] = draft_of(t, mprob[t]);
             }
@@ -2888,8 +2892,8 @@ struct Engine {
         if (T < 1 || !k[0].mtmex[T]) throw std::runtime_error("q4e: no MTP window of that layout");
         for (int s = 0, t = 0; s < (int) lay.size(); ++s)   // row t: slot s's pair j, its token at pos[s] + j
             for (int j = 0; j < lay[(size_t) s]; ++j, ++t) emb_row(toks[t], pos[s] + j, k[0].h_me + t * N, s);
-        std::memcpy(k[1].h_me, k[0].h_me, (size_t) T * N * 4);
-        *k[1].h_mtm = *k[0].h_mtm;
+        fan_out(&Card::h_me, (size_t) T * N);
+        for (int c = 1; c < nc; ++c) *k[c].h_mtm = *k[0].h_mtm;
         for (auto& kc : k) {
             *kc.h_wT = T;
             *kc.h_snap = 0;
@@ -2974,8 +2978,8 @@ struct Engine {
             ple_rows(toks[t], k[0].h_wple + t * N);
             hist.push_back(toks[t]);
         }
-        std::memcpy(k[1].h_wemb, k[0].h_wemb, (size_t) T * N * 4);
-        std::memcpy(k[1].h_wple, k[0].h_wple, (size_t) T * N * 4);
+        fan_out(&Card::h_wemb, (size_t) T * N);
+        fan_out(&Card::h_wple, (size_t) T * N);
         for (auto& kc : k) {
             *kc.h_pos = pos0;
             *kc.h_wT = T;
@@ -3040,17 +3044,11 @@ struct Engine {
         t_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - wt2).count();
         CK(cudaSetDevice(k[0].dev));
         prof_collect();
-        for (int t = 0; t < T; ++t) {
-            const float v0 = k[0].h_wam[2 * t], v1 = k[1].h_wam[2 * t];
-            int i0, i1;
-            std::memcpy(&i0, &k[0].h_wam[2 * t + 1], 4);
-            std::memcpy(&i1, &k[1].h_wam[2 * t + 1], 4);
-            next[t] = v1 > v0 ? i1 : i0;
-        }
+        for (int t = 0; t < T; ++t) next[t] = merge_tok(&Card::h_wam, 2 * t);
         if (fold) {
             mprob.resize(TMAX);
             for (int t = 0; t < T; ++t) {
-                if (k[0].h_ftok[t] != next[t] || k[1].h_ftok[t] != next[t])
+                if (std::any_of(k.begin(), k.end(), [&](const Card& kc) { return kc.h_ftok[t] != next[t]; }))
                     throw std::runtime_error("q4e: the fold's token of row " + std::to_string(t) + " is not the window's");
                 const float v0 = k[0].h_mam[3 * t], v1 = k[1].h_mam[3 * t];
                 int i0, i1;
@@ -3149,7 +3147,7 @@ struct Engine {
     void mtp_window(const int* toks, int T, int pos0, int* draft) {
         Acc acc{t_mtp, n_mtp};
         for (int t = 0; t < T; ++t) emb_row(toks[t], pos0 + t, k[0].h_me + t * N);   // (pairs: the token at pos0 + t)
-        std::memcpy(k[1].h_me, k[0].h_me, (size_t) T * N * 4);
+        fan_out(&Card::h_me, (size_t) T * N);
         for (auto& kc : k) {
             *kc.h_pos = pos0;
             *kc.h_wT = T;
@@ -3313,8 +3311,8 @@ struct Engine {
             throw std::runtime_error("q4e: without graphs a token alone is dense: the context is at most " + std::to_string(DENSE_MAX));
         emb_row(tok, pos, k[0].h_emb);
         ple_rows(tok, k[0].h_pe);
-        std::memcpy(k[1].h_emb, k[0].h_emb, N * 4);
-        std::memcpy(k[1].h_pe, k[0].h_pe, N * 4);
+        fan_out(&Card::h_emb, N);
+        fan_out(&Card::h_pe, N);
         for (auto& kc : k) {
             *kc.h_pos = pos;
             CK(cudaSetDevice(kc.dev));
@@ -3347,11 +3345,18 @@ struct Engine {
         }
         CK(cudaSetDevice(k[0].dev));
         prof_collect();
-        const float v0 = k[0].h_am[0], v1 = k[1].h_am[0];
-        int i0, i1;
-        std::memcpy(&i0, &k[0].h_am[1], 4);
-        std::memcpy(&i1, &k[1].h_am[1], 4);
-        return v1 > v0 ? i1 : i0;
+        return merge_tok(&Card::h_am, 0);
+    }
+    // the token of the cards' argmaxes at buf[at] (value, index as float bits): the largest value, ties to the lowest card
+    int merge_tok(float* Card::*buf, int at) const {
+        const int b = card_argmax(nc, [&](int j) { return (k[(size_t) j].*buf)[at]; });
+        int ix;
+        std::memcpy(&ix, &(k[(size_t) b].*buf)[at + 1], 4);
+        return ix;
+    }
+    // n floats of card 0's host buffer buf into every other card's
+    void fan_out(float* Card::*buf, size_t n) {
+        for (int c = 1; c < nc; ++c) std::memcpy(k[(size_t) c].*buf, k[0].*buf, n * 4);
     }
 };
 }  // namespace q4e

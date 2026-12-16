@@ -138,6 +138,7 @@ static void layout_n34() {
     expect(p0.get[1] == Ref{0, 0} && p0.get[2] == Ref{-1, 2 * SB}, "mixed: card 0 reads 1 locally, 2 from host");
     expect(p2.nput == 1 && p2.put[0] == Ref{-1, 2 * SB}, "mixed: card 2 publishes only to host");
     expect(!m.all_p2p() && legs("p2p", 3).all_p2p() && !legs(nullptr, 2).all_p2p() && legs("p2p:0-1", 2).all_p2p(), "all_p2p");
+    expect(m.some_p2p() && !legs("host", 3).some_p2p() && legs("p2p:1-2", 3).some_p2p(), "some_p2p");
     group("N=3/N=4 slot/flag/rank math + mixed legs", r0, f0);
 }
 

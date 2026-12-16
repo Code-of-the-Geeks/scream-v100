@@ -8,6 +8,8 @@
 
 #include <cstdint>
 
+#include "q4e_topo.hpp"
+
 namespace q4e {
 
 // ------------------------------------------------------------------ weight types (GGUF numbering)
@@ -271,44 +273,57 @@ __global__ void k_mv_f32(const float* __restrict__ W, int ncols, const float* __
     if (lane == 0) y[r] = s;
 }
 
-// ------------------------------------------------------------------ the exchange of partial sums between the two cards
-// Each card writes its partial sum and a counter; each waits for the other's counter and adds card 0's + card 1's (the same
-// bits on both). host: through page-locked host memory both cards map; p2p: straight into the other card's memory.
-constexpr int XR = 4;   // ring slots (a card is at most one exchange ahead of the other)
-struct Xchg {
-    float* slot[2];             // [XR][N] where card c's partials land, as card c writes them (host: mapped; p2p: in the reader's memory)
-    volatile unsigned* flag[2]; // card c's counter, as the reader sees it
-    float* rd_slot[2];          // the same, as the reading card sees them
-    volatile unsigned* rd_flag[2];
-};
-// card c: its partial into slot c[k % XR], then its counter k + 1 (k: this card's exchange count in cnt[0])
-__global__ void k_put(const float* __restrict__ part, float* slot, volatile unsigned* flag, const unsigned* __restrict__ cnt) {
-    const unsigned k = cnt[0];
-    float* s = slot + (size_t) (k % XR) * 16 * N;   // slots of TMAX (16) x N (q4e_win.cuh)
-    for (int i = threadIdx.x; i < N; i += blockDim.x) s[i] = part[i];
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) *flag = k + 1;
+// ------------------------------------------------------------------ the exchange of partial sums between the cards
+// Each card writes its partial sum and a counter to every place its XPut names; each waits for every other card's counter and adds
+// the partials in card order, (p0 + p1) + p2 .. (the same bits on every card). Host legs: through page-locked host memory every card
+// maps; card-to-card legs: straight into the other card's memory (q4e_topo.hpp).
+constexpr int XR = 4;   // ring slots (a card is at most one exchange ahead of any other)
+// thread 0: the counters k + 1 into every place o names (after the partials and a system fence)
+__device__ __forceinline__ void x_raise(const XPut& o, unsigned k) {
+    Q4E_UNROLL
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= o.n) break;
+        *o.flag[d] = k + 1;
+    }
 }
-// wait for the other card's counter k + 1, then full = slot0 + slot1 (own values from part), counter + 1
-__global__ void k_get(const float* __restrict__ part, const float* other_slot, volatile unsigned* other_flag, unsigned* cnt, float* __restrict__ full,
-                      int c) {
-    const unsigned k = cnt[0];
-    if (threadIdx.x == 0) {
+// thread 0: wait for every other card's counter k + 1 (~20 s each: that card is gone), then a system fence
+__device__ __forceinline__ void x_wait(const XGet& g, unsigned k, const char* what) {
+    Q4E_UNROLL
+    for (int j = 0; j < NCMAX; ++j) {
+        if (j >= g.nc) break;
+        if (j == g.c) continue;
         long long t0 = clock64();
-        while ((int) (*other_flag - (k + 1)) < 0) {
-            if (clock64() - t0 > 30000000000LL) {   // ~20 s: the other card is gone
-                printf("q4e: exchange %u waits too long\n", k);
+        while ((int) (*g.flag[j] - (k + 1)) < 0) {
+            if (clock64() - t0 > 30000000000LL) {
+                printf("q4e: %s %u waits too long\n", what, k);
                 __trap();
             }
         }
-        __threadfence_system();
     }
+    __threadfence_system();
+}
+// its partial into slot k % XR of every place o names, then the counters k + 1 (k: this card's exchange count in cnt[0])
+__global__ void k_put(const float* __restrict__ part, XPut o, const unsigned* __restrict__ cnt) {
+    const unsigned k = cnt[0];
+    Q4E_UNROLL
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= o.n) break;
+        float* s = o.slot[d] + (size_t) (k % XR) * 16 * N;   // slots of TMAX (16) x N (q4e_win.cuh)
+        for (int i = threadIdx.x; i < N; i += blockDim.x) s[i] = part[i];
+    }
+    __threadfence_system();
     __syncthreads();
-    const float* o = other_slot + (size_t) (k % XR) * 16 * N;
+    if (threadIdx.x == 0) x_raise(o, k);
+}
+// wait for every other card's counter k + 1, then full = the card-order sum (own values from part), counter + 1
+__global__ void k_get(const float* __restrict__ part, XGet g, unsigned* cnt, float* __restrict__ full) {
+    const unsigned k = cnt[0];
+    if (threadIdx.x == 0) x_wait(g, k, "exchange");
+    __syncthreads();
+    const size_t r = (size_t) (k % XR) * 16 * N;
     for (int i = threadIdx.x; i < N; i += blockDim.x) {
-        const float mine = part[i], theirs = __ldcv(o + i);
-        full[i] = c == 0 ? mine + theirs : theirs + mine;
+        const float mine = part[i];
+        full[i] = card_sum(g.nc, [&](int j) { return j == g.c ? mine : __ldcv(g.slot[j] + r + i); });
     }
     __syncthreads();
     if (threadIdx.x == 0) cnt[0] = k + 1;

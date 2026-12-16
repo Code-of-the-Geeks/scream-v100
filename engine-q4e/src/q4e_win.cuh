@@ -4296,75 +4296,67 @@ __global__ void k_w_zero(float* __restrict__ y, int n, const int* __restrict__ p
 }
 
 // the exchange of a window's partial sums (T x N)
-__global__ void k_w_put(const float* __restrict__ part, float* slot, volatile unsigned* flag, const unsigned* __restrict__ cnt,
-                        const int* __restrict__ pT) {
+__global__ void k_w_put(const float* __restrict__ part, XPut o, const unsigned* __restrict__ cnt, const int* __restrict__ pT) {
     const unsigned k = cnt[0];
     const int n = pT[0] * N;
-    float* s = slot + (size_t) (k % XR) * TMAX * N;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = part[i];
+    Q4E_UNROLL
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= o.n) break;
+        float* s = o.slot[d] + (size_t) (k % XR) * TMAX * N;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = part[i];
+    }
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) *flag = k + 1;
+    if (threadIdx.x == 0) x_raise(o, k);
 }
-__global__ void k_w_get(const float* __restrict__ part, const float* other_slot, volatile unsigned* other_flag, unsigned* cnt, float* __restrict__ full,
-                        int c, const int* __restrict__ pT) {
+__global__ void k_w_get(const float* __restrict__ part, XGet g, unsigned* cnt, float* __restrict__ full, const int* __restrict__ pT) {
     const unsigned k = cnt[0];
     const int n = pT[0] * N;
-    if (threadIdx.x == 0) {
-        long long t0 = clock64();
-        while ((int) (*other_flag - (k + 1)) < 0) {
-            if (clock64() - t0 > 30000000000LL) {
-                printf("q4e: window exchange %u waits too long\n", k);
-                __trap();
-            }
-        }
-        __threadfence_system();
-    }
+    if (threadIdx.x == 0) x_wait(g, k, "window exchange");
     __syncthreads();
-    const float* o = other_slot + (size_t) (k % XR) * TMAX * N;
+    const size_t r = (size_t) (k % XR) * TMAX * N;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float mine = part[i], theirs = __ldcv(o + i);
-        full[i] = c == 0 ? mine + theirs : theirs + mine;
+        const float mine = part[i];
+        full[i] = card_sum(g.nc, [&](int j) { return j == g.c ? mine : __ldcv(g.slot[j] + r + i); });
     }
     __syncthreads();
     if (threadIdx.x == 0) cnt[0] = k + 1;
 }
-// k_w_put + k_w_get in one block (one launch less an exchange; the same bits): the partials out, then the other card's in
-__global__ void __launch_bounds__(1024) k_w_xchg(const float* __restrict__ part, float* slot, volatile unsigned* flag, const float* other_slot, volatile unsigned* other_flag,
-                         unsigned* cnt, float* __restrict__ full, int c, const int* __restrict__ pT) {
+// k_w_put + k_w_get in one block (one launch less an exchange; the same bits): the partials out, then the other cards' in
+__global__ void __launch_bounds__(1024) k_w_xchg(const float* __restrict__ part, XPut o, XGet g, unsigned* cnt, float* __restrict__ full,
+                                                 const int* __restrict__ pT) {
     const unsigned k = cnt[0];
     const int n = pT[0] * N;
-    float* s = slot + (size_t) (k % XR) * TMAX * N;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = part[i];
+    const size_t r = (size_t) (k % XR) * TMAX * N;
+    Q4E_UNROLL
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= o.n) break;
+        float* s = o.slot[d] + r;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = part[i];
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *flag = k + 1;
-        long long t0 = clock64();
-        while ((int) (*other_flag - (k + 1)) < 0) {
-            if (clock64() - t0 > 30000000000LL) {
-                printf("q4e: window exchange %u waits too long\n", k);
-                __trap();
-            }
-        }
-        __threadfence_system();
+        x_raise(o, k);
+        x_wait(g, k, "window exchange");
     }
     __syncthreads();
-    const float* o = other_slot + (size_t) (k % XR) * TMAX * N;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float mine = part[i], theirs = __ldcv(o + i);
-        full[i] = c == 0 ? mine + theirs : theirs + mine;
+        const float mine = part[i];
+        full[i] = card_sum(g.nc, [&](int j) { return j == g.c ? mine : __ldcv(g.slot[j] + r + i); });
     }
     __syncthreads();
     if (threadIdx.x == 0) cnt[0] = k + 1;
 }
+// the 8-byte word of a value for exchange k
+__device__ __forceinline__ unsigned long long x_word(unsigned k, float v) { return ((unsigned long long) (k + 1) << 32) | __float_as_uint(v); }
 // k_w_xchg8 + k_w_combine in one block for a window of exactly TT tokens (the same bits): thread x keeps the full sums of columns x and
 // x + 1024 it makes, which are all the columns its 8 residual values a token (D-index j 1024 + x, j = 0..7) take; their res loaded
-// before the wait. A 256-value chunk's sum of squares as k_w_combine's block makes it: warp sums, then a warp a chunk over its 8
+// before the wait. The other cards' words are read card after card, each card's added in card order. A 256-value chunk's sum of
+// squares as k_w_combine's block makes it: warp sums, then a warp a chunk over its 8
 template <int TT>
-__global__ void __launch_bounds__(1024) k_w_xchg8c(const float* __restrict__ part, unsigned long long* slot, const unsigned long long* other,
-                                                   unsigned* cnt, int c, float* __restrict__ res, const float* __restrict__ li,
-                                                   float* __restrict__ sqp) {
+__global__ void __launch_bounds__(1024) k_w_xchg8c(const float* __restrict__ part, XPut8 po, XGet8 g, unsigned* cnt, float* __restrict__ res,
+                                                   const float* __restrict__ li, float* __restrict__ sqp) {
     constexpr int n = TT * N;
     const unsigned k = cnt[0];
     const int x = threadIdx.x, warp = x >> 5, lane = x & 31;
@@ -4376,27 +4368,40 @@ __global__ void __launch_bounds__(1024) k_w_xchg8c(const float* __restrict__ par
 #pragma unroll
         for (int s = 0; s < HC; ++s) sg[t][s] = li[t * (LR + HC) + LR + s];
     }
-    unsigned long long* sl = slot + (size_t) (k % XR) * TMAX * N;
+    const size_t ro = (size_t) (k % XR) * TMAX * N;
 #pragma unroll
-    for (int j = 0; j < 2 * TT; ++j) sl[x + j * 1024] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(part[x + j * 1024]);
-    const volatile unsigned long long* o = other + (size_t) (k % XR) * TMAX * N;
-    unsigned long long w[2 * TT];
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= po.n) break;
+        unsigned long long* sl = po.slot[d] + ro;
 #pragma unroll
-    for (int j = 0; j < 2 * TT; ++j) w[j] = o[x + j * 1024];
-    float full[2 * TT];   // column (j % 2) 1024 + x of token j / 2
+        for (int j = 0; j < 2 * TT; ++j) sl[x + j * 1024] = x_word(k, part[x + j * 1024]);
+    }
+    float full[2 * TT] = {};   // column (j % 2) 1024 + x of token j / 2
 #pragma unroll
-    for (int j = 0; j < 2 * TT; ++j) {
-        const int i = x + j * 1024;
-        const long long t0 = clock64();
-        while ((unsigned) (w[j] >> 32) != k + 1) {
-            w[j] = o[i];
-            if (clock64() - t0 > 30000000000LL) {
-                printf("q4e: window exchange %u (8-byte words, combine) waits too long\n", k);
-                __trap();
-            }
+    for (int q = 0; q < NCMAX; ++q) {
+        if (q >= g.nc) break;
+        if (q == g.c) {
+#pragma unroll
+            for (int j = 0; j < 2 * TT; ++j) full[j] = card_acc(q, full[j], part[x + j * 1024]);
+            continue;
         }
-        const float mine = part[i], theirs = __uint_as_float((unsigned) w[j]);
-        full[j] = c == 0 ? mine + theirs : theirs + mine;
+        const volatile unsigned long long* o = g.slot[q] + ro;
+        unsigned long long w[2 * TT];
+#pragma unroll
+        for (int j = 0; j < 2 * TT; ++j) w[j] = o[x + j * 1024];
+#pragma unroll
+        for (int j = 0; j < 2 * TT; ++j) {
+            const int i = x + j * 1024;
+            const long long t0 = clock64();
+            while ((unsigned) (w[j] >> 32) != k + 1) {
+                w[j] = o[i];
+                if (clock64() - t0 > 30000000000LL) {
+                    printf("q4e: window exchange %u (8-byte words, combine) waits too long\n", k);
+                    __trap();
+                }
+            }
+            full[j] = card_acc(q, full[j], __uint_as_float((unsigned) w[j]));
+        }
     }
     static_assert(n <= 8 * 1024, "k_w_xchg8c: T <= 4");
     __shared__ float parts[32][8];   // [chunk][warp of the chunk]
@@ -4420,41 +4425,68 @@ __global__ void __launch_bounds__(1024) k_w_xchg8c(const float* __restrict__ par
     }
     if (x == 0) cnt[0] = k + 1;
 }
+// the other cards' 8-byte words of exchange k into full, card after card in card order (8 words a thread read at once, then each one
+// waited on: a lone wait a word reads them one after another over PCIe); c2: when card order's last card's first word came
+__device__ __forceinline__ void x_get8(const float* __restrict__ part, const XGet8& g, unsigned k, float* __restrict__ full, int n, long long* c2) {
+    const size_t r = (size_t) (k % XR) * TMAX * N;
+    for (int base = threadIdx.x; base < n; base += blockDim.x * 8) {
+        float acc[8] = {};
+        Q4E_UNROLL
+        for (int q = 0; q < NCMAX; ++q) {
+            if (q >= g.nc) break;
+            if (q == g.c) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int i = base + j * blockDim.x;
+                    if (i < n) acc[j] = card_acc(q, acc[j], part[i]);
+                }
+                continue;
+            }
+            const volatile unsigned long long* o = g.slot[q] + r;
+            unsigned long long w[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int i = base + j * blockDim.x;
+                w[j] = i < n ? o[i] : 0ull;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int i = base + j * blockDim.x;
+                if (i >= n) break;
+                const long long t0 = clock64();
+                while ((unsigned) (w[j] >> 32) != k + 1) {
+                    w[j] = o[i];
+                    if (clock64() - t0 > 30000000000LL) {
+                        printf("q4e: window exchange %u (8-byte words) waits too long\n", k);
+                        __trap();
+                    }
+                }
+                if (i == 0 && c2) *c2 = clock64();
+                acc[j] = card_acc(q, acc[j], __uint_as_float((unsigned) w[j]));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = base + j * blockDim.x;
+            if (i < n) full[i] = acc[j];
+        }
+    }
+}
 // k_w_put8 + k_w_get8 in one block
-__global__ void __launch_bounds__(1024) k_w_xchg8(const float* __restrict__ part, unsigned long long* slot, const unsigned long long* other, unsigned* cnt, float* __restrict__ full,
-                          int c, const int* __restrict__ pT, long long* xt = nullptr) {
+__global__ void __launch_bounds__(1024) k_w_xchg8(const float* __restrict__ part, XPut8 po, XGet8 g, unsigned* cnt, float* __restrict__ full,
+                                                  const int* __restrict__ pT, long long* xt = nullptr) {
     const long long c0 = clock64();
     const unsigned k = cnt[0];
     const int n = pT[0] * N;
-    unsigned long long* s = slot + (size_t) (k % XR) * TMAX * N;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(part[i]);
+#pragma unroll
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= po.n) break;
+        unsigned long long* s = po.slot[d] + (size_t) (k % XR) * TMAX * N;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = x_word(k, part[i]);
+    }
     const long long c1 = clock64();
     long long c2 = 0;
-    const volatile unsigned long long* o = other + (size_t) (k % XR) * TMAX * N;
-    for (int base = threadIdx.x; base < n; base += blockDim.x * 8) {
-        unsigned long long w[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int i = base + j * blockDim.x;
-            w[j] = i < n ? o[i] : 0ull;
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int i = base + j * blockDim.x;
-            if (i >= n) break;
-            const long long t0 = clock64();
-            while ((unsigned) (w[j] >> 32) != k + 1) {
-                w[j] = o[i];
-                if (clock64() - t0 > 30000000000LL) {
-                    printf("q4e: window exchange %u (8-byte words) waits too long\n", k);
-                    __trap();
-                }
-            }
-            if (i == 0) c2 = clock64();
-            const float mine = part[i], theirs = __uint_as_float((unsigned) w[j]);
-            full[i] = c == 0 ? mine + theirs : theirs + mine;
-        }
-    }
+    x_get8(part, g, k, full, n, &c2);
     __syncthreads();
     if (threadIdx.x == 0) {
         cnt[0] = k + 1;
@@ -4464,31 +4496,22 @@ __global__ void __launch_bounds__(1024) k_w_xchg8(const float* __restrict__ part
         }
     }
 }
-// k_w_get + k_w_combine for the exact-T graphs (the same bits): blocks (D / 256, T) each wait for the other card's slot, add their
+// k_w_get + k_w_combine for the exact-T graphs (the same bits): blocks (D / 256, T) each wait for the other cards' slots, add their
 // 256 partial sums and combine; the last block to finish (done) moves the exchange's counter
-__global__ void k_w_getc(const float* __restrict__ part, const float* other_slot, volatile unsigned* other_flag, unsigned* cnt, unsigned* done,
-                         int c, float* __restrict__ res, const float* __restrict__ li, float* __restrict__ sqp) {
+__global__ void k_w_getc(const float* __restrict__ part, XGet g, unsigned* cnt, unsigned* done, float* __restrict__ res,
+                         const float* __restrict__ li, float* __restrict__ sqp) {
     const int t = blockIdx.y;
     const unsigned k = cnt[0];
     __shared__ bool last;
-    if (threadIdx.x == 0) {
-        long long t0 = clock64();
-        while ((int) (*other_flag - (k + 1)) < 0) {
-            if (clock64() - t0 > 30000000000LL) {
-                printf("q4e: window exchange %u waits too long\n", k);
-                __trap();
-            }
-        }
-        __threadfence_system();
-    }
+    if (threadIdx.x == 0) x_wait(g, k, "window exchange");
     __syncthreads();
     const int i = blockIdx.x * 256 + threadIdx.x;
-    const float* o = other_slot + (size_t) (k % XR) * TMAX * N;
-    const float mine = part[t * N + i % N], theirs = __ldcv(o + t * N + i % N);
-    const float out = c == 0 ? mine + theirs : theirs + mine;
-    const float r = res[t * D + i] + out * 2.f * sigm(li[t * (LR + HC) + LR + i / N]);
-    res[t * D + i] = r;
-    const float s = block_sum(r * r);
+    const size_t r = (size_t) (k % XR) * TMAX * N + t * N + i % N;
+    const float mine = part[t * N + i % N];
+    const float out = card_sum(g.nc, [&](int j) { return j == g.c ? mine : __ldcv(g.slot[j] + r); });
+    const float rr = res[t * D + i] + out * 2.f * sigm(li[t * (LR + HC) + LR + i / N]);
+    res[t * D + i] = rr;
+    const float s = block_sum(rr * rr);
     if (threadIdx.x == 0) {
         sqp[t * 32 + blockIdx.x] = s;
         last = atomicAdd(done, 1u) == gridDim.x * gridDim.y - 1;
@@ -4499,40 +4522,30 @@ __global__ void k_w_getc(const float* __restrict__ part, const float* other_slot
         cnt[0] = k + 1;
     }
 }
-// k_w_get + k_w_combine in one block for a window of exactly TT tokens (the same bits): one wait on the other card's flag, its
+// k_w_get + k_w_combine in one block for a window of exactly TT tokens (the same bits): one wait on the other cards' flags, their
 // T x N partials read once into shared memory beside this card's, then res += out 2 sigmoid(inject) and each 256-value chunk's
 // sum of squares made as k_w_combine's blocks make it (a group of 8 warps a chunk, 4 chunks at a time)
 template <int TT>
-__global__ void __launch_bounds__(1024) k_w_getc1(const float* __restrict__ part, const float* other_slot, volatile unsigned* other_flag,
-                                                  unsigned* cnt, int c, float* __restrict__ res, const float* __restrict__ li,
-                                                  float* __restrict__ sqp) {
+__global__ void __launch_bounds__(1024) k_w_getc1(const float* __restrict__ part, XGet g, unsigned* cnt, float* __restrict__ res,
+                                                  const float* __restrict__ li, float* __restrict__ sqp) {
     __shared__ float out[TT * N];
     __shared__ float parts[32];
     const unsigned k = cnt[0];
-    if (threadIdx.x == 0) {
-        long long t0 = clock64();
-        while ((int) (*other_flag - (k + 1)) < 0) {
-            if (clock64() - t0 > 30000000000LL) {
-                printf("q4e: window exchange %u waits too long\n", k);
-                __trap();
-            }
-        }
-        __threadfence_system();
-    }
+    if (threadIdx.x == 0) x_wait(g, k, "window exchange");
     __syncthreads();
-    const float* o = other_slot + (size_t) (k % XR) * TMAX * N;
+    const size_t r = (size_t) (k % XR) * TMAX * N;
     for (int e = threadIdx.x; e < TT * N; e += 1024) {
-        const float mine = part[e], theirs = __ldcv(o + e);
-        out[e] = c == 0 ? mine + theirs : theirs + mine;
+        const float mine = part[e];
+        out[e] = card_sum(g.nc, [&](int j) { return j == g.c ? mine : __ldcv(g.slot[j] + r + e); });
     }
     __syncthreads();
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = threadIdx.x >> 8, tg = threadIdx.x & 255;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gr = threadIdx.x >> 8, tg = threadIdx.x & 255;
     for (int t = 0; t < TT; ++t)
         for (int b0 = 0; b0 < D / 256; b0 += 4) {
-            const int b = b0 + g, i = b * 256 + tg;
-            const float r = res[t * D + i] + out[t * N + i % N] * 2.f * sigm(li[t * (LR + HC) + LR + i / N]);
-            res[t * D + i] = r;
-            const float v = warp_sum(r * r);
+            const int b = b0 + gr, i = b * 256 + tg;
+            const float rr = res[t * D + i] + out[t * N + i % N] * 2.f * sigm(li[t * (LR + HC) + LR + i / N]);
+            res[t * D + i] = rr;
+            const float v = warp_sum(rr * rr);
             __syncthreads();
             if (lane == 0) parts[warp] = v;
             __syncthreads();
@@ -4547,41 +4560,20 @@ __global__ void __launch_bounds__(1024) k_w_getc1(const float* __restrict__ part
 }
 // the exchange in 8-byte words (Inkling p52): a value with its exchange's number in the high half, so the reader waits on each word
 // it reads (no fence, no flag); the ring of XR slots keeps an old word's number from matching
-__global__ void __launch_bounds__(1024) k_w_put8(const float* __restrict__ part, unsigned long long* slot, const unsigned* __restrict__ cnt, const int* __restrict__ pT) {
+__global__ void __launch_bounds__(1024) k_w_put8(const float* __restrict__ part, XPut8 po, const unsigned* __restrict__ cnt, const int* __restrict__ pT) {
     const unsigned k = cnt[0];
     const int n = pT[0] * N;
-    unsigned long long* s = slot + (size_t) (k % XR) * TMAX * N;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(part[i]);
-}
-__global__ void __launch_bounds__(1024) k_w_get8(const float* __restrict__ part, const unsigned long long* other, unsigned* cnt, float* __restrict__ full, int c,
-                         const int* __restrict__ pT) {
-    const unsigned k = cnt[0];
-    const int n = pT[0] * N;
-    const volatile unsigned long long* o = other + (size_t) (k % XR) * TMAX * N;
-    // 8 words a thread read at once, then each one waited on (a lone wait a word reads them one after another over PCIe)
-    for (int base = threadIdx.x; base < n; base += blockDim.x * 8) {
-        unsigned long long w[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int i = base + j * blockDim.x;
-            w[j] = i < n ? o[i] : 0ull;
-        }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int i = base + j * blockDim.x;
-            if (i >= n) break;
-            const long long t0 = clock64();
-            while ((unsigned) (w[j] >> 32) != k + 1) {
-                w[j] = o[i];
-                if (clock64() - t0 > 30000000000LL) {
-                    printf("q4e: window exchange %u (8-byte words) waits too long\n", k);
-                    __trap();
-                }
-            }
-            const float mine = part[i], theirs = __uint_as_float((unsigned) w[j]);
-            full[i] = c == 0 ? mine + theirs : theirs + mine;
-        }
+    for (int d = 0; d < NCMAX - 1; ++d) {
+        if (d >= po.n) break;
+        unsigned long long* s = po.slot[d] + (size_t) (k % XR) * TMAX * N;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = x_word(k, part[i]);
     }
+}
+__global__ void __launch_bounds__(1024) k_w_get8(const float* __restrict__ part, XGet8 g, unsigned* cnt, float* __restrict__ full,
+                                                 const int* __restrict__ pT) {
+    const unsigned k = cnt[0];
+    x_get8(part, g, k, full, pT[0] * N, nullptr);
     __syncthreads();
     if (threadIdx.x == 0) cnt[0] = k + 1;
 }

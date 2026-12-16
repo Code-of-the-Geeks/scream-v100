@@ -9,6 +9,7 @@
 // Card-to-card legs: each card's receive region in its own memory holds one slot (and one 128-byte flag, one 8-byte-word slot) for
 // every other card, in card order without itself (recv_rank); a card pushes into each card-to-card peer's region.
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <string>
@@ -57,9 +58,9 @@ Q4E_HD float card_sum(int nc, F part) {
         if (j < nc) s += part(j);
     return s;
 }
-// the card whose value is largest, scanning from card 0 up with a strict >: ties (and NaNs) stay with the lowest card
+// the card whose value is largest, scanning from card 0 up with a strict >: ties (and NaNs) stay with the lowest card (the host's merges)
 template <class F>
-Q4E_HD int card_argmax(int nc, F val) {
+inline int card_argmax(int nc, F val) {
     int b = 0;
     for (int j = 1; j < nc; ++j)
         if (val(j) > val(b)) b = j;
@@ -81,6 +82,11 @@ struct Topo {
     bool any_p2p(int c) const {
         for (int j = 0; j < nc; ++j)
             if (leg_p2p(c, j)) return true;
+        return false;
+    }
+    bool some_p2p() const {
+        for (int c = 0; c < nc; ++c)
+            if (any_p2p(c)) return true;
         return false;
     }
     bool all_p2p() const {
