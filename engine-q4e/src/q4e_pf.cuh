@@ -991,10 +991,12 @@ __global__ void k_pf_ple_hist(const float* __restrict__ xn, float* __restrict__ 
     for (int k = 0; k < 9; ++k) hist[(size_t) k * D + c] = v[k];
 }
 
-// ---------------------------------------------------------------- the exchange's sum (both cards: card 0's + card 1's)
-__global__ void k_pf_add(const float* __restrict__ mine, const float* __restrict__ theirs, float* __restrict__ full, int c, size_t n) {
+// ---------------------------------------------------------------- the exchange's sum (every card: card 0's + card 1's + .., in card order)
+// recv: the other cards' partials, card j's at recv_rank(c, j) x stride (topo::rd::pf_sum)
+__global__ void k_pf_add(const float* __restrict__ mine, const float* __restrict__ recv, size_t stride, float* __restrict__ full, int nc, int c,
+                         size_t n) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
-        full[i] = c == 0 ? mine[i] + theirs[i] : theirs[i] + mine[i];
+        full[i] = topo::rd::pf_sum(mine, recv, stride, nc, c, i);
 }
 // f16 of n values as HcUp makes mixed_h from mixed (Q4E_PF_HCSPLIT: the rows of mixed copied from the other card)
 __global__ void k_pf_f16(const float* __restrict__ x, __half* __restrict__ y, size_t n) {

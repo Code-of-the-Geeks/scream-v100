@@ -6,8 +6,9 @@
 // history and Engine::hist, so window() goes on from there; with the drafter, the MTP layer's K / V and QSA keys of the pairs
 // (token at p + 1, h of p) over the chunk too. Tokens at QSA_LONG and after attend to QSA's selection (k_idx_sel's rules).
 //
-// A half's partial sums go to the other card over the bus (cudaMemcpyPeerAsync on each card's exchange stream) and are added in
-// card order there; meanwhile the compute stream goes on with the other half. Per layer, on each compute stream: [take A] mix A,
+// A half's partial sums go to every other card on each card's exchange stream (topo::rd: cudaMemcpyPeerAsync on Q4E_XCHG's
+// card-to-card legs only, staged through page-locked host memory on every other leg) and are added in card order there; meanwhile
+// the compute stream goes on with the other half. Per layer, on each compute stream: [take A] mix A,
 // [take B] mix B, [take A] MoE A, [take B] MoE B. Half B's token mixer runs after half A's (the GDN states, the KV cache and PLE's
 // history go on from A).
 #pragma once
@@ -100,6 +101,8 @@ struct Bufs {
     int *dT = nullptr, *dpos = nullptr, *dTq = nullptr, *dposq = nullptr, *dposm = nullptr;
     int* hi = nullptr;   // their page-locked staging: two sets of 8 (Reader's chunks alternate)
     float *emb, *pemb, *res, *sqp, *rs, *lip, *li, *mixed, *part, *recv, *full;
+    int npeer = 1;        // the other cards: recv holds each one's partial sums, card j's at recv_rank(c, j) x rstride
+    size_t rstride = 0;
     __half *xn, *lo, *mixed_h;
     float *qkvz, *cy, *go_raw;
     float2* gb;
@@ -116,9 +119,10 @@ struct Bufs {
     float *pk, *pkn, *pqn, *pv, *pg, *pgn;
     float *memb = nullptr, *mres = nullptr, *msqp = nullptr;   // the MTP layer's pairs: the next tokens' embeddings, its residual
     __half* mx = nullptr;
-    void alloc(int tm, cudaStream_t s, bool mtp) {
+    void alloc(int tm, cudaStream_t s, bool mtp, int np = 1) {
         TM = tm;
         st = s;
+        npeer = np;
         scs = MAXPOS / 4;
         di = dmal<int>(8);
         dT = di, dpos = di + 1, dTq = di + 2, dposq = di + 3, dposm = di + 4;
@@ -130,10 +134,11 @@ struct Bufs {
         cnt = dmal<int>(NEXP); off = dmal<int>(NEXP); ntiles = dmal<int>(1);
     }
     // the bytes of a half chunk of tm tokens on its card (all but a few small ones: make_reader's choice of the chunk)
-    static size_t bytes(int tm, bool mtp) {
+    static size_t bytes(int tm, bool mtp, int np = 1) {
         Bufs b;
         Carve n;
         b.scs = MAXPOS / 4;
+        b.npeer = np;
         b.lay(n, tm, mtp);
         return n.used;
     }
@@ -143,7 +148,8 @@ struct Bufs {
         qb = (int) std::min<size_t>(T, std::max<size_t>(64, ((size_t) 72 << 20) / ((size_t) scs * 4) / 64 * 64));
         emb = cv.get<float>(T * N); pemb = cv.get<float>(T * N); res = cv.get<float>(T * D); sqp = cv.get<float>(T * 32); rs = cv.get<float>(T * HC);
         lip = cv.get<float>(4 * T * LR); li = cv.get<float>(T * (LR + HC)); mixed = cv.get<float>(T * N); part = cv.get<float>(T * N);
-        recv = cv.get<float>(T * N); full = cv.get<float>(T * N);
+        rstride = T * N;
+        recv = cv.get<float>(npeer * T * N); full = cv.get<float>(T * N);
         xn = cv.get<__half>(T * D); lo = cv.get<__half>(T * LR); mixed_h = cv.get<__half>(T * N);
         // a layer's three phases (GDN | attention | MoE) run one after the other on this half's stream: their scratch shares one
         // pool the size of the largest (5 Dec: ~110 KB a token less, room for bigger chunks; Q4E_PF_POOL=0: apart)
@@ -489,24 +495,33 @@ struct Chunk {
     }
 };
 
-// ---------------------------------------------------------------- both cards: the whole model over chunks
+// ---------------------------------------------------------------- every card: the whole model over chunks
 struct Reader {
     Engine& en;
     int TM = 2048;             // a chunk's tokens
     bool mtp = false;          // the MTP layer's cache over the pairs too
-    Bufs b[2][2];              // [card][half]
-    Stage stage[2];            // [card] (two tiers)
-    cudaStream_t xs[2];        // each card's exchange stream
-    cudaEvent_t P[2][2], X[2][2];
-    cudaEvent_t M[2][2], G[2][2];      // Q4E_PF_HCSPLIT: a card's own rows of mixed made, the other card's rows copied to it
-    cudaStream_t gs[2] = {nullptr, nullptr};   // Q4E_PF_GDNSIDE: each card's stream for the GDN recurrence
-    cudaEvent_t GA[2][2], GB[2][2];            // a half's recurrence inputs made (main stream), its recurrence done (gs)
+    int nc = 2;                // the cards (Engine::nc)
+    Bufs b[NCMAX][2];          // [card][half]
+    Stage stage[NCMAX];        // [card] (two tiers)
+    cudaStream_t xs[NCMAX];    // each card's exchange stream
+    cudaEvent_t P[NCMAX][2], X[NCMAX][2];
+    cudaEvent_t M[NCMAX][2], G[NCMAX][2];      // Q4E_PF_HCSPLIT: a card's own rows of mixed made, the other cards' rows copied to it
+    cudaStream_t gs[NCMAX] = {};               // Q4E_PF_GDNSIDE: each card's stream for the GDN recurrence
+    cudaEvent_t GA[NCMAX][2], GB[NCMAX][2];    // a half's recurrence inputs made (main stream), its recurrence done (gs)
     int ple_last = -1;                // the last layer with PLE (it reads every row of the residual)
-    cudaEvent_t SD[2], SC[2], SR[2];   // [half]: its selection made (on the card that made it), copied to the other card, the other
-                                       // card's stream past its last use of the lists' memory (the phases share a pool)
+    cudaEvent_t SD[2];                // [half]: its selection made (on card h, the card that makes it)
+    cudaEvent_t SC[NCMAX][2], SR[NCMAX][2];   // [card][half] on every other card: copied to it, its stream past its last use of the
+                                              // lists' memory (the phases share a pool)
+    // the host legs (topo::rd): each card's stages in page-locked host memory, [card][half], the rows at their own offsets (mixed and
+    // res: the card's own rows only, from row 0); HS: a card's stage copies of a move queued (its exchange stream)
+    struct HStage {
+        float *part = nullptr, *mixed = nullptr, *res = nullptr;
+        int *pl = nullptr, *pln = nullptr;
+    } hst[NCMAX][2];
+    cudaEvent_t HS[NCMAX][2] = {};
     // page-locked staging of a chunk's rows, two sets: chunk k fills set k % 2 once the copies of chunk k - 2 are done (cp)
     float *h_emb[2], *h_pemb[2], *h_memb[2];
-    cudaEvent_t cp[2][2], fin[2][2];   // [set][card]: the chunk's copies queued before it, the chunk's end
+    cudaEvent_t cp[2][NCMAX], fin[2][NCMAX];   // [set][card]: the chunk's copies queued before it, the chunk's end
     bool cp_on[2] = {false, false};
     int nchunk = 0;
     std::vector<std::pair<std::string, double>> prof;   // card 0's pieces (timing)
@@ -516,19 +531,32 @@ struct Reader {
     bool timing = false;
     bool kid = false;   // two tiers: the cache the identity for this read so far (g_kid)
     std::vector<std::pair<std::string, cudaEvent_t>> marks;
-    Reader(Engine& e, int tm, bool with_mtp) : en(e), TM(tm), mtp(with_mtp) {
-        for (int c = 0; c < 2; ++c) {
+    Reader(Engine& e, int tm, bool with_mtp) : en(e), TM(tm), mtp(with_mtp), nc(e.nc) {
+        const int cap = (TM + 1) / 2 + 4;   // a half's rows at most
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             for (int h = 0; h < 2; ++h) {
-                b[c][h].alloc((TM + 1) / 2 + 4, en.k[c].st, mtp);
+                b[c][h].alloc(cap, en.k[c].st, mtp, nc - 1);
                 CK(cudaEventCreateWithFlags(&P[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&X[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&M[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&G[c][h], cudaEventDisableTiming));
-                if (c == h) CK(cudaEventCreateWithFlags(&SD[h], cudaEventDisableTiming));   // card h makes half h's selection
-                else {   // the other card copies it
-                    CK(cudaEventCreateWithFlags(&SC[h], cudaEventDisableTiming));
-                    CK(cudaEventCreateWithFlags(&SR[h], cudaEventDisableTiming));
+                if (topo::rd::sel_maker(c, h)) CK(cudaEventCreateWithFlags(&SD[h], cudaEventDisableTiming));   // card h makes half h's selection
+                else {   // every other card copies it
+                    CK(cudaEventCreateWithFlags(&SC[c][h], cudaEventDisableTiming));
+                    CK(cudaEventCreateWithFlags(&SR[c][h], cudaEventDisableTiming));
+                }
+                if (en.legs.any_host(c)) {   // the stages of a card with a host leg (only the moves this configuration makes)
+                    HStage& g = hst[c][h];
+                    const size_t own = (size_t) cap / nc + 1;
+                    CK(cudaEventCreateWithFlags(&HS[c][h], cudaEventDisableTiming));
+                    CK(cudaHostAlloc(&g.part, (size_t) cap * N * 4, cudaHostAllocPortable));
+                    if (hcsplit()) CK(cudaHostAlloc(&g.mixed, own * N * 4, cudaHostAllocPortable));
+                    if (hcsplit() && mtp) CK(cudaHostAlloc(&g.res, own * D * 4, cudaHostAllocPortable));
+                    if (topo::rd::sel_maker(c, h)) {
+                        CK(cudaHostAlloc(&g.pl, (size_t) cap * QSA_PL * 4, cudaHostAllocPortable));
+                        CK(cudaHostAlloc(&g.pln, (size_t) cap * 4, cudaHostAllocPortable));
+                    }
                 }
                 CK(cudaEventCreateWithFlags(&cp[h][c], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&fin[h][c], cudaEventDisableTiming));
@@ -562,11 +590,13 @@ struct Reader {
                 }
                 b[c][0].stg = b[c][1].stg = &sg;
             }
-            // without peer access (cards that cannot reach each other) cudaMemcpyPeerAsync goes through host memory: slower, the same bits
-            const cudaError_t pe = cudaDeviceEnablePeerAccess(en.k[1 - c].dev, 0);
-            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled && pe != cudaErrorPeerAccessUnsupported)
-                throw std::runtime_error("q4e-pf: peer access");
-            cudaGetLastError();
+            // peer access on the card-to-card legs only (setup_exchange enabled them already); a host leg never reaches the peer APIs
+            for (int j = 0; j < nc; ++j) {
+                if (!en.legs.leg_p2p(c, j)) continue;
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(en.k[j].dev, 0);
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) throw std::runtime_error("q4e-pf: peer access");
+                cudaGetLastError();
+            }
         }
         for (int il = 0; il < NL; ++il)
             if (en.k[0].L[il].ple) ple_last = il;
@@ -597,34 +627,80 @@ struct Reader {
         for (auto& m : marks) CK(cudaEventDestroy(m.second));
         marks.clear();
     }
-    // half h's partial sums are queued on both compute streams: each card's exchange stream pulls the other's and adds them
-    void send(int h, int T) {
-        for (int c = 0; c < 2; ++c) {
+    // the moves of plan p for half h (topo::rd), rb bytes a row: first each stage's copies to host memory on its card's exchange
+    // stream once the card's rows are made (ev), recorded in HS; then each card's pulls on its exchange stream after its own ev, a
+    // card-to-card pull after its source's ev (cudaMemcpyPeerAsync: the p2p legs only), a staged one after the source's HS; then
+    // done(d). src(s): card s's buffer; dst(q): where pull q's row 0 lands on card q.d; stg(s, r): card s's stage at row r
+    template <class Src, class Dst, class Stg, class Ev, class Done>
+    void move(const topo::rd::Plan& p, int h, size_t rb, Src src, Dst dst, Stg stg, Ev ev, Done done) {
+        bool st[NCMAX] = {};
+        for (int i = 0; i < p.npub; ++i) {
+            const topo::rd::Pub& u = p.pub[i];
+            CK(cudaSetDevice(en.k[u.s].dev));
+            if (!st[u.s]) CK(cudaStreamWaitEvent(xs[u.s], ev(u.s), 0));
+            st[u.s] = true;
+            CK(cudaMemcpyAsync(stg(u.s, u.r0), (const char*) src(u.s) + u.r0 * rb, u.n * rb, cudaMemcpyDeviceToHost, xs[u.s]));
+        }
+        for (int c = 0; c < nc; ++c)
+            if (st[c]) {
+                CK(cudaSetDevice(en.k[c].dev));
+                CK(cudaEventRecord(HS[c][h], xs[c]));
+            }
+        for (int d = 0; d < nc; ++d) {
+            bool any = false;
+            for (int i = 0; i < p.npull; ++i) {
+                const topo::rd::Pull& q = p.pull[i];
+                if (q.d != d) continue;
+                if (!any) {
+                    CK(cudaSetDevice(en.k[d].dev));
+                    CK(cudaStreamWaitEvent(xs[d], ev(d), 0));
+                    any = true;
+                }
+                char* to = (char*) dst(q) + q.r0 * rb;
+                if (q.peer) {
+                    CK(cudaStreamWaitEvent(xs[d], ev(q.s), 0));
+                    CK(cudaMemcpyPeerAsync(to, en.k[d].dev, (const char*) src(q.s) + q.r0 * rb, en.k[q.s].dev, q.n * rb, xs[d]));
+                } else {
+                    CK(cudaStreamWaitEvent(xs[d], HS[q.s][h], 0));
+                    CK(cudaMemcpyAsync(to, stg(q.s, q.r0), q.n * rb, cudaMemcpyHostToDevice, xs[d]));
+                }
+            }
+            if (any) done(d);
+        }
+    }
+    // the partial sums' move (ALL: the half's rows; OWN: each card's own rows), each card's sum in card order (k_pf_add) on its
+    // exchange stream, then X
+    void xsum(topo::rd::Kind kind, int h, int T) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             CK(cudaEventRecord(P[c][h], en.k[c].st));
         }
-        for (int c = 0; c < 2; ++c) {
-            CK(cudaSetDevice(en.k[c].dev));
-            CK(cudaStreamWaitEvent(xs[c], P[c][h], 0));
-            CK(cudaStreamWaitEvent(xs[c], P[1 - c][h], 0));
-            CK(cudaMemcpyPeerAsync(b[c][h].recv, en.k[c].dev, b[1 - c][h].part, en.k[1 - c].dev, (size_t) T * N * 4, xs[c]));
-            k_pf_add<<<128, 256, 0, xs[c]>>>(b[c][h].part, b[c][h].recv, b[c][h].full, c, (size_t) T * N);
-            CK(cudaEventRecord(X[c][h], xs[c]));
-        }
+        const size_t rb = (size_t) N * 4;
+        move(topo::rd::plan(en.legs, kind, T), h, rb, [&](int s) { return b[s][h].part; },
+             [&](const topo::rd::Pull& q) { return b[q.d][h].recv + (size_t) q.rank * b[q.d][h].rstride; },
+             [&](int s, int r) { return (char*) hst[s][h].part + r * rb; }, [&](int c) { return P[c][h]; },
+             [&](int c) {
+                 Bufs& bb = b[c][h];
+                 const size_t o = kind == topo::rd::OWN ? (size_t) own0(c, T) * N : 0;
+                 const size_t n = kind == topo::rd::OWN ? (size_t) ownn(c, T) * N : (size_t) T * N;
+                 k_pf_add<<<128, 256, 0, xs[c]>>>(bb.part + o, bb.recv + o, bb.rstride, bb.full + o, nc, c, n);
+                 CK(cudaEventRecord(X[c][h], xs[c]));
+             });
     }
+    // half h's partial sums are queued on every compute stream: each card's exchange stream pulls the others' and adds them
+    void send(int h, int T) { xsum(topo::rd::ALL, h, T); }
     // Q4E_PF_CXN=0: k_w_combine and k_pf_xn apart
     static bool cxn_on() {
         static const bool v = [] { const char* e = std::getenv("Q4E_PF_CXN"); return !(e && std::string(e) == "0"); }();
         return v;
     }
-    // half h's residual takes the sum (both cards' exchanges of h done: the other card has this card's part too); with the next
+    // half h's residual takes the sum (every card's exchange of h done: the others have this card's part too); with the next
     // mixer's norm on each card (mixer: Layer's member, the mixer right after this) k_pf_cxn makes its xn and rs too (Chunk::hc's
     // xn_done; 5 Dec, the same bits)
     void take(int h, int T, int il = -1, float* Layer::*mixer = nullptr) {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
-            CK(cudaStreamWaitEvent(en.k[c].st, X[c][h], 0));
-            CK(cudaStreamWaitEvent(en.k[c].st, X[1 - c][h], 0));
+            for (int j = 0; j < nc; ++j) CK(cudaStreamWaitEvent(en.k[c].st, X[j][h], 0));
             Bufs& bb = b[c][h];
             if (mixer && cxn_on())
                 k_pf_cxn<<<dim3(HC, T), 256, 0, en.k[c].st>>>(bb.res, bb.full, bb.li, bb.sqp, en.k[c].L[il].*mixer, bb.xn, bb.rs, EPS);
@@ -633,9 +709,10 @@ struct Reader {
         }
         mark("combine (waits)");
     }
-    // Q4E_PF_HCSPLIT=1 / 2 (6 Dec; off without it): a card runs the mixers over its own rows of a half alone (card 0 the first
-    // T / 2 tokens, card 1 the rest) and copies the other rows of mixed from the other card; the exchange then brings the sums of
-    // its own rows only (the same bytes over the link: half the partial sums, half of mixed). The mixers' kernels work a token at
+    // Q4E_PF_HCSPLIT=1 / 2 (6 Dec; off without it): a card runs the mixers over its own rows of a half alone (topo::rd::own0: each
+    // card its share in card order; two cards: card 0 the first T / 2 tokens, card 1 the rest) and copies the other rows of mixed
+    // from the other cards; the exchange then brings the sums of its own rows only (the same bytes over the link: half the partial
+    // sums, half of mixed at two cards). The mixers' kernels work a token at
     // a time, so the bits stay. From the PLE layer's MoE on (PLE reads every row of the residual on both cards); a chunk in one
     // piece (under 128 tokens) goes as before. 1: both halves' mixers, then both halves' layers (a half's copy runs under the
     // other half's mixer); 2: half after half
@@ -672,7 +749,7 @@ struct Reader {
     // each half's norm and output projection once its recurrence is done, then its exchange (own: the cards' own rows)
     void gdn_tail(int nh, const int* hlen, int il, bool own) {
         for (int h = 0; h < nh; ++h) {
-            for (int c = 0; c < 2; ++c) {
+            for (int c = 0; c < nc; ++c) {
                 CK(cudaSetDevice(en.k[c].dev));
                 Bufs& bb = b[c][h];
                 CK(cudaStreamWaitEvent(bb.st, GB[c][h], 0));
@@ -682,8 +759,8 @@ struct Reader {
             own ? send_own(h, hlen[h]) : send(h, hlen[h]);
         }
     }
-    static int own0(int c, int T) { return c ? T / 2 : 0; }
-    static int ownn(int c, int T) { return c ? T - T / 2 : T / 2; }
+    int own0(int c, int T) const { return topo::rd::own0(nc, c, T); }
+    int ownn(int c, int T) const { return topo::rd::ownn(nc, c, T); }
     // a half's rows r0.. as buffers of their own (lip is scratch: from its start)
     static Bufs rows(const Bufs& b, int r0) {
         Bufs v = b;
@@ -692,29 +769,14 @@ struct Reader {
         v.full += (size_t) r0 * N;
         return v;
     }
-    // send for the cards' own rows: a card pulls the other's partial sums of its rows and adds them (card 0's + card 1's, as send)
-    void send_own(int h, int T) {
-        for (int c = 0; c < 2; ++c) {
-            CK(cudaSetDevice(en.k[c].dev));
-            CK(cudaEventRecord(P[c][h], en.k[c].st));
-        }
-        for (int c = 0; c < 2; ++c) {
-            CK(cudaSetDevice(en.k[c].dev));
-            const size_t o = (size_t) own0(c, T) * N, n = (size_t) ownn(c, T) * N;
-            CK(cudaStreamWaitEvent(xs[c], P[c][h], 0));
-            CK(cudaStreamWaitEvent(xs[c], P[1 - c][h], 0));
-            CK(cudaMemcpyPeerAsync(b[c][h].recv + o, en.k[c].dev, b[1 - c][h].part + o, en.k[1 - c].dev, n * 4, xs[c]));
-            k_pf_add<<<128, 256, 0, xs[c]>>>(b[c][h].part + o, b[c][h].recv + o, b[c][h].full + o, c, n);
-            CK(cudaEventRecord(X[c][h], xs[c]));
-        }
-    }
-    // take for the cards' own rows (both cards' exchanges of h done: the other card has its rows of this card's part and, a
+    // send for the cards' own rows: a card pulls the others' partial sums of its rows and adds them (card 0's + card 1's + .., as send)
+    void send_own(int h, int T) { xsum(topo::rd::OWN, h, T); }
+    // take for the cards' own rows (every card's exchange of h done: the others have their rows of this card's part and, a
     // sublayer on, of its mixed: the copies run on the exchange stream before the exchange)
     void take_own(int h, int T, int il = -1, float* Layer::*mixer = nullptr) {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
-            CK(cudaStreamWaitEvent(en.k[c].st, X[c][h], 0));
-            CK(cudaStreamWaitEvent(en.k[c].st, X[1 - c][h], 0));
+            for (int j = 0; j < nc; ++j) CK(cudaStreamWaitEvent(en.k[c].st, X[j][h], 0));
             const Bufs v = rows(b[c][h], own0(c, T));
             const int n = ownn(c, T);
             if (mixer && cxn_on())
@@ -724,10 +786,10 @@ struct Reader {
         }
         mark("combine (waits)");
     }
-    // a mixer (Layer's members) over each card's own rows of half h, then the other card's rows of mixed: f32 copied, f16 made
+    // a mixer (Layer's members) over each card's own rows of half h, then the other cards' rows of mixed: f32 copied, f16 made
     // from it as HcUp makes it. G: the half's mixed whole on the card
     void mix_own(int h, int T, int il, float* Layer::*norm, Mat Layer::*di, Mat Layer::*up, bool xn_done) {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             const Layer& L = en.k[c].L[il];
             Bufs v = rows(b[c][h], own0(c, T));
@@ -735,67 +797,69 @@ struct Reader {
             if (c == 0) mark("hc");
             CK(cudaEventRecord(M[c][h], en.k[c].st));
         }
-        for (int c = 0; c < 2; ++c) {
-            CK(cudaSetDevice(en.k[c].dev));
-            const size_t o = (size_t) own0(1 - c, T) * N, n = (size_t) ownn(1 - c, T) * N;
-            CK(cudaStreamWaitEvent(xs[c], M[c][h], 0));   // (its own stream past the last layer's reads of these rows)
-            CK(cudaStreamWaitEvent(xs[c], M[1 - c][h], 0));
-            CK(cudaMemcpyPeerAsync(b[c][h].mixed + o, en.k[c].dev, b[1 - c][h].mixed + o, en.k[1 - c].dev, n * 4, xs[c]));
-            k_pf_f16<<<128, 256, 0, xs[c]>>>(b[c][h].mixed + o, b[c][h].mixed_h + o, n);
-            CK(cudaEventRecord(G[c][h], xs[c]));
-        }
+        // (a card's exchange stream waits for its own M: its stream past the last layer's reads of these rows)
+        const topo::rd::Plan p = topo::rd::plan(en.legs, topo::rd::ROWS, T);
+        const size_t rb = (size_t) N * 4;
+        move(p, h, rb, [&](int s) { return b[s][h].mixed; }, [&](const topo::rd::Pull& q) { return b[q.d][h].mixed; },
+             [&](int s, int r) { return (char*) hst[s][h].mixed + (size_t) (r - own0(s, T)) * rb; }, [&](int c) { return M[c][h]; },
+             [&](int c) {
+                 for (int i = 0; i < p.npull; ++i)
+                     if (p.pull[i].d == c) {
+                         const size_t o = (size_t) p.pull[i].r0 * N;
+                         k_pf_f16<<<128, 256, 0, xs[c]>>>(b[c][h].mixed + o, b[c][h].mixed_h + o, (size_t) p.pull[i].n * N);
+                     }
+                 CK(cudaEventRecord(G[c][h], xs[c]));
+             });
     }
-    // the chunk's end with the MTP layer's cache: its pairs read every row of the last residual, so each card copies the other's
-    // rows; both streams wait for both copies (the next chunk writes the residual)
+    // the chunk's end with the MTP layer's cache: its pairs read every row of the last residual, so each card copies the others'
+    // rows; every stream waits for every copy (the next chunk writes the residual)
     void res_own(int h, int T) {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             CK(cudaEventRecord(M[c][h], en.k[c].st));
         }
-        for (int c = 0; c < 2; ++c) {
+        const size_t rb = (size_t) D * 4;
+        move(topo::rd::plan(en.legs, topo::rd::ROWS, T), h, rb, [&](int s) { return b[s][h].res; },
+             [&](const topo::rd::Pull& q) { return b[q.d][h].res; },
+             [&](int s, int r) { return (char*) hst[s][h].res + (size_t) (r - own0(s, T)) * rb; }, [&](int c) { return M[c][h]; },
+             [&](int c) { CK(cudaEventRecord(G[c][h], xs[c])); });
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
-            const size_t o = (size_t) own0(1 - c, T) * D, n = (size_t) ownn(1 - c, T) * D;
-            CK(cudaStreamWaitEvent(xs[c], M[c][h], 0));
-            CK(cudaStreamWaitEvent(xs[c], M[1 - c][h], 0));
-            CK(cudaMemcpyPeerAsync(b[c][h].res + o, en.k[c].dev, b[1 - c][h].res + o, en.k[1 - c].dev, n * 4, xs[c]));
-            CK(cudaEventRecord(G[c][h], xs[c]));
-        }
-        for (int c = 0; c < 2; ++c) {
-            CK(cudaSetDevice(en.k[c].dev));
-            CK(cudaStreamWaitEvent(en.k[c].st, G[0][h], 0));
-            CK(cudaStreamWaitEvent(en.k[c].st, G[1][h], 0));
+            for (int j = 0; j < nc; ++j) CK(cudaStreamWaitEvent(en.k[c].st, G[j][h], 0));
         }
         mark("residual (waits)");
     }
     int hlen[2] = {0, 0};
-    // with the joint attention card h makes half h's QSA selection alone and copies it to the other card (Q4E_PF_SPLITSEL=0: both
+    // with the joint attention card h makes half h's QSA selection alone and copies it to the other cards (Q4E_PF_SPLITSEL=0: both
     // cards make both, as Strata's engine does; the same scores and lists either way, so the same bits)
     static bool split_sel() {
         static const bool v = [] { const char* e = std::getenv("Q4E_PF_SPLITSEL"); return !(e && std::string(e) == "0"); }();
         return v;
     }
-    // half h's selection lists (pl: QSA_PL entries a QSA token, pln: their counts) from card h to card 1 - h, on that card's exchange
-    // stream; its compute stream waits for them
+    // half h's selection lists (pl: QSA_PL entries a QSA token, pln: their counts) from card h to every other card, on that card's
+    // exchange stream; its compute stream waits for them
     void share_sel(const Layer& L, const int* ps) {
         int Tq[2];
         for (int h = 0; h < 2; ++h) Tq[h] = hlen[h] - Chunk::qsa_first(L, hlen[h], ps[h]);
-        for (int h = 0; h < 2; ++h) {   // every event first: neither card's waits hold up the other half's copy
+        for (int h = 0; h < 2; ++h) {   // every event first: no card's waits hold up the other half's copy
             if (Tq[h] <= 0) continue;
-            CK(cudaSetDevice(en.k[h].dev));
-            CK(cudaEventRecord(SD[h], en.k[h].st));
-            CK(cudaSetDevice(en.k[1 - h].dev));
-            CK(cudaEventRecord(SR[h], en.k[1 - h].st));
+            for (int c = 0; c < nc; ++c) {
+                CK(cudaSetDevice(en.k[c].dev));
+                CK(cudaEventRecord(topo::rd::sel_maker(c, h) ? SD[h] : SR[c][h], en.k[c].st));
+            }
         }
         for (int h = 0; h < 2; ++h) {
             if (Tq[h] <= 0) continue;
-            const int d = 1 - h;
-            CK(cudaSetDevice(en.k[d].dev));
-            CK(cudaStreamWaitEvent(xs[d], SR[h], 0));
-            CK(cudaStreamWaitEvent(xs[d], SD[h], 0));
-            CK(cudaMemcpyPeerAsync(b[d][h].pl, en.k[d].dev, b[h][h].pl, en.k[h].dev, (size_t) Tq[h] * QSA_PL * 4, xs[d]));
-            CK(cudaMemcpyPeerAsync(b[d][h].pln, en.k[d].dev, b[h][h].pln, en.k[h].dev, (size_t) Tq[h] * 4, xs[d]));
-            CK(cudaEventRecord(SC[h], xs[d]));
-            CK(cudaStreamWaitEvent(en.k[d].st, SC[h], 0));
+            const topo::rd::Plan p = topo::rd::plan(en.legs, topo::rd::SEL, Tq[h], h);
+            auto ev = [&](int c) { return topo::rd::sel_maker(c, h) ? SD[h] : SR[c][h]; };
+            const size_t rl = (size_t) QSA_PL * 4;
+            move(p, h, rl, [&](int s) { return b[s][h].pl; }, [&](const topo::rd::Pull& q) { return b[q.d][h].pl; },
+                 [&](int s, int r) { return (char*) hst[s][h].pl + r * rl; }, ev, [](int) {});
+            move(p, h, 4, [&](int s) { return b[s][h].pln; }, [&](const topo::rd::Pull& q) { return b[q.d][h].pln; },
+                 [&](int s, int r) { return (char*) hst[s][h].pln + r * 4; }, ev, [&](int d) {
+                     CK(cudaEventRecord(SC[d][h], xs[d]));
+                     CK(cudaStreamWaitEvent(en.k[d].st, SC[d][h], 0));
+                 });
         }
     }
     // timing: the blocks both halves' lists hold on card 0 (what staging only the picked blocks would copy), against the visible ones
@@ -829,7 +893,7 @@ struct Reader {
     void chunk(const int* toks, int T, int pos0) {
         const int s = nchunk++ & 1;
         if (cp_on[s])
-            for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(cp[s][c]));
+            for (int c = 0; c < nc; ++c) CK(cudaEventSynchronize(cp[s][c]));
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
         g_kid = kid;
         for (int t = 0; t < T; ++t) {
@@ -841,7 +905,7 @@ struct Reader {
         const int nh = T >= 128 ? 2 : 1;   // short chunks in one piece: their exchanges are small, the halves' launches are not
         hlen[0] = nh == 2 ? (T / 2 + 3) / 4 * 4 : T;
         hlen[1] = T - hlen[0];
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             for (int h = 0, t0 = 0; h < nh; t0 += hlen[h], ++h) {
                 Bufs& bb = b[c][h];
@@ -871,7 +935,7 @@ struct Reader {
             // shallow depth the whole segment had been copied while the attention waited)
             const int pre = ja && !kid ? pos0 : 0;
             if (pre > 0)
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < nc; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
                     for (int s = 0; s < 2; ++s) Chunk::stage_rows(stage[c], en.k[c].L[il], s, s * QSA_SEG, pre, en.k[c].st);
                 }
@@ -882,7 +946,7 @@ struct Reader {
                     mix_own(h, hlen[h], il, &Layer::hca_norm, &Layer::hca_di, &Layer::hca_up, fx);
                 };
                 auto body = [&](int h, int t0) {
-                    for (int c = 0; c < 2; ++c) {
+                    for (int c = 0; c < nc; ++c) {
                         CK(cudaSetDevice(en.k[c].dev));
                         const Layer& L = en.k[c].L[il];
                         Bufs& bb = b[c][h];
@@ -905,7 +969,7 @@ struct Reader {
             for (int h = 0, t0 = 0; h < nh; t0 += hlen[h], ++h) {
                 const bool fx = il > 0 && !en.k[0].L[il].ple && cxn_on();   // take makes the mixer's xn (no PLE between)
                 if (il > 0) take(h, hlen[h], fx ? il : -1, fx ? &Layer::hca_norm : nullptr);
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < nc; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
                     const Layer& L = en.k[c].L[il];
                     Bufs& bb = b[c][h];
@@ -927,14 +991,14 @@ struct Reader {
             if (ja) {   // both halves' QSA over the staged segments, then each half's output and exchange as before
                 const int ps[2] = {pos0, pos0 + hlen[0]};
                 if (split_sel()) share_sel(en.k[0].L[il], ps);
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < nc; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
                     Bufs* bs[2] = {&b[c][0], &b[c][1]};
                     Chunk::attn_qsa(bs, hlen, ps, 2, en.k[c].L[il], pre);
                 }
                 if (timing) cover(en.k[0].L[il], ps);
                 for (int h = 0; h < nh; ++h) {
-                    for (int c = 0; c < 2; ++c) {
+                    for (int c = 0; c < nc; ++c) {
                         CK(cudaSetDevice(en.k[c].dev));
                         Chunk::attn_post(b[c][h], en.k[c].L[il], hlen[h], ps[h]);
                     }
@@ -948,7 +1012,7 @@ struct Reader {
                     mix_own(h, hlen[h], il, &Layer::hcf_norm, &Layer::hcf_di, &Layer::hcf_up, cxn_on());
                 };
                 auto body = [&](int h) {
-                    for (int c = 0; c < 2; ++c) {
+                    for (int c = 0; c < nc; ++c) {
                         CK(cudaSetDevice(en.k[c].dev));
                         const Layer& L = en.k[c].L[il];
                         Bufs& bb = b[c][h];
@@ -973,7 +1037,7 @@ struct Reader {
             } else
             for (int h = 0; h < nh; ++h) {
                 take(h, hlen[h], il, &Layer::hcf_norm);
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < nc; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
                     const Layer& L = en.k[c].L[il];
                     Bufs& bb = b[c][h];
@@ -1000,12 +1064,12 @@ struct Reader {
         }
         if (mtp)
             for (int h = 0; h < nh; ++h)
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < nc; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
                     Chunk::mtp_kv(b[c][h], en.k[c], hlen[h]);
                     if (c == 0) mark("mtp cache");
                 }
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             CK(cudaEventRecord(fin[s][c], en.k[c].st));
         }
@@ -1055,7 +1119,7 @@ struct Reader {
             collect();
             i += T;
             if (prev >= 0) {
-                for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(fin[ps][c]));
+                for (int c = 0; c < nc; ++c) CK(cudaEventSynchronize(fin[ps][c]));
                 if (done && !done(prev)) {
                     en.sync();
                     return false;
@@ -1091,7 +1155,7 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     if (!cv && !slots) {
         const size_t keep = (size_t) (std::getenv("Q4E_PF_KEEP_MIB") ? std::atoi(std::getenv("Q4E_PF_KEEP_MIB")) : 400) << 20;
         for (int c : {4096, 3072})
-            if (2 * Bufs::bytes((c + 1) / 2 + 4, mtp) + keep < fr) { tm = c; break; }
+            if (2 * Bufs::bytes((c + 1) / 2 + 4, mtp, en.nc - 1) + keep < fr) { tm = c; break; }
     }
     const char* mv = std::getenv("Q4E_PF_MIN");
     en.pf_min = mv ? std::max(1, std::atoi(mv)) : 32;
@@ -1104,6 +1168,8 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     CK(cudaMemGetInfo(&f1, &t0));
     std::fprintf(stderr, "q4e: prompts of %d+ tokens in chunks of %d%s (%.2f GB a card, %.2f GB left)%s\n", en.pf_min + 1, tm,
                  cv ? "" : slots ? " (the slots take the memory)" : " (by the free memory)", (f0 - f1) / 1e9, f1 / 1e9, mtp ? ", the MTP layer's cache too" : "");
+    if (!en.legs.all_p2p())
+        std::fprintf(stderr, "q4e: the read's moves card to card on the Q4E_XCHG legs only, through page-locked host memory on the others\n");
     if (Reader::hcsplit())
         std::fprintf(stderr, "q4e: Q4E_PF_HCSPLIT=%d: the read's mixers over each card's own rows (after PLE layer %d)\n", Reader::hcsplit(), r->ple_last);
     return r;

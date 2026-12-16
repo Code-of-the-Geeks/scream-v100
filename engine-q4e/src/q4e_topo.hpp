@@ -223,7 +223,7 @@ struct Plan {
 };
 // card c's full sum of element i (k_pf_add): its own partial, every other card's from its receive buffer at recv_rank(c, j) x stride,
 // in card order
-Q4E_HD float pf_sum(const float* mine, const float* recv, size_t stride, int nc, int c, size_t i) {
+Q4E_HD float pf_sum(const float* __restrict__ mine, const float* __restrict__ recv, size_t stride, int nc, int c, size_t i) {
     return card_sum(nc, [&](int j) { return j == c ? mine[i] : recv[(size_t) recv_rank(c, j) * stride + i]; });
 }
 // the card that makes half h's selection (split_sel)
