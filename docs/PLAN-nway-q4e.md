@@ -1,88 +1,148 @@
-# PLAN — N-way exchange generalization for the q4e engine
+# PLAN — N-way exchange generalization for the q4e engine (v2)
 
-Status: PROPOSED (owner review pending) — 2026-12-16
-Target board: edouble, 3x V100-SXM2-16GB (GPU0+1 NVLink NV6 pair; GPU2 adapter-mounted, PHB/SYS legs)
-Repo: ~/llmstuff/scream-p100-q4e — work on branch `nway-exchange` in worktree `~/llmstuff/scream-p100-q4e_wt`; prod tree stays on main, read-only to all packets.
+Status: v2 — corrected by the P0 audit (2026-12-16). P0 complete (dual-session, corroborated; canonical doc
+`~/myprojects/scratch/edouble-stage/nway-audit/NWAY-AUDIT.md`). **Decision 0 (owner ruling) blocks all N>2 code.**
+P2 dispatched; P1 held until Decision 0 + owner ack.
 
-## 1. Goal and prize
+Target board: edouble, 3x V100-SXM2-16GB (GPU0+1 NVLink NV6 pair; GPU2 adapter-mounted, PHB/SYS legs).
+Repo: ~/llmstuff/scream-p100-q4e — all work in worktree `~/llmstuff/scream-p100-q4e_wt`, branch `nway-exchange`;
+prod tree stays on main, read-only to every packet.
 
-Generalize q4e tensor-split exchange from the hardwired 2-card pair to N cards, first target N=3.
+## 1. Goal and prize (corrected arithmetic)
 
-- 48 GiB pool: ~10.6 GiB weights per card instead of 15.9 → real on-card KV headroom (the pair runs 2.86 GB free total today, KV tiered to host).
-- Q8-class quants (~35-40 GiB) become servable.
-- Performance envelope pre-registered from the 12-16 probes (section 2).
+q4e is a pure tensor split: every layer runs on every card, each card holding half of every tensor
+(half the attention/GDN heads, ONE KV head per card, half of every expert's rows AND down columns, half the
+vocabulary — audit §0.1). At N=2 each card holds ~10.6 GiB of weights (~21 GiB total model) plus KV/buffers →
+15.9 GiB footprint per card with ~2.9 GB free total and KV tiered to host.
 
-## 2. Measured envelope (edouble, 2026-12-16, same harness/prompt)
+- N=3: ~7 GiB weights per card → ~3.5 GiB more per-card headroom for on-card KV.
+- Q8-class total (~35-40 GiB) fits the 48 GiB pool — the pool math survives; the per-card weights figure in v1
+  (10.6 "instead of 15.9") conflated weights with footprint and is corrected here.
+
+## 2. Measured envelope (edouble, 2026-12-16) + composition caveat
 
 | leg | exchange mode | decode | prefill (497 tok) | status |
 |---|---|---|---|---|
-| GPU0+1 NVLink | p2p NVLink | 227-229 t/s | 1862 t/s | baseline |
-| GPU0+2 UPI/TNS | host staging | 213.9-219.5 t/s (~95%) | 1737.8 t/s (~93%) | stable, correct |
-| GPU1+2 PHB | p2p PCIe | crash | 40+ s then fault | unusable |
+| GPU0+1 NVLink | p2p + fold | 227-229 t/s | 1862 t/s | baseline (prod config) |
+| GPU0+2 UPI/TNS | host auto-downgrade, fold OFF (MTP catch-up #46) | 213.9-219.5 t/s (~95%) | 1737.8 t/s (~93%) | stable, correct |
+| GPU1+2 PHB | p2p | crash | 40+ s then fault | unusable |
 
-Key facts:
-- Exchange volume is KB-class activation partials → latency-bound, not bandwidth-bound → host-RAM staging is near-parity.
-- `cudaDeviceCanAccessPeer` LIES about DMA reliability on this Haswell-EP board (PHB leg: CanAccessPeer=OK, runtime crash). The engine must never infer p2p safety from it.
-- `Q4E_XCHG` env already switches host vs card-to-card exchange (q4e.cu:986).
+Caveats found by the audit (verified in source 12-16):
+- The two configs differ in MORE than the link: baseline ran fold ON (p2p), the probe ran fold OFF
+  (host mode disables fold: q4e.cu:1019, 1238) using the #46 catch-up path. The ~95% figure is
+  host+catch-up vs p2p+fold.
+- **Q4E_XCHG=host does NOT cover the prefill reader**: the chunked reader always enables peer access where the
+  driver allows and uses cudaMemcpyPeerAsync (q4e_pf_read.cuh:565-569, 610) — on the PHB leg, prefill would
+  still do the exact P2P DMA that crashed, even in "host" mode. Host-on-PHB is NOT a safe configuration until
+  P3 adds a reader host-staging mode.
+- MTP does NOT multiply exchanges per token: exchange counts are per window (80 verify + 2 per draft step +
+  1 fold — same for every N). What N changes is fan-in per exchange (wait for N-1 peers) and merge width.
+  The real risk is per-exchange latency = slowest of the peers.
 
-Evidence: RESULTS-split3-2026-12-16.md, RESULTS-pair-probe-2026-12-16.md, bench CSVs + logs in edouble `~/myprojects/scratch/edouble-stage/`.
+## 3. Design decisions
 
-## 3. Design (pre-registered)
+- **D1 — exchange topology (target):** host staging as the uniform default for every leg, p2p opt-in for
+  NVLink-confirmed legs only, owner-set per deployment; engine never infers p2p safety from CanAccessPeer
+  (PHB crash lesson). PREREQUISITE: the reader needs its own host-staging mode (P3) before host-everywhere
+  is safe. Fold is p2p-only today; hosting fold over mapped host memory (f_peer/f_own → host slots) is a
+  contained option the audit flags as unverified — measure before adopting.
+- **D2 — card container:** `Card k[2]` (q4e.cu:940) → N-sized container; all direct k[0]/k[1] refs indexed.
+  Note: `for (auto& kc : k)` loops are already N-generic (audit §3); the pair shape lives in the direct refs,
+  the [2] arrays, the complements, and the kernel arguments.
+- **D3 — slot/flag layout (CORROBORATED by audit):** the host layout is already publish-once/pull-(N-1) —
+  all-to-all via host at N=2. Generalize `2*sb + 256` → `N*sb + 128*N`, `x_slot = dp + c*sb`,
+  `x_flag = dp + N*sb + 128*c`, reader gets a source stride instead of one r_slot. XR=4 ring argument holds
+  for any N. Tagged 8-byte-word protocol works unchanged over host memory. BIT EXACTNESS: with 3+ terms float
+  addition is not associative — every card must add partials in card-index order ((p0+p1)+p2); argmax merges
+  use strict `>` scanning cards ascending, ties to the lowest card.
+- **D4 — REPLACED (v1 was wrong):** there is no layer placement in q4e to generalize. N-way means sharding
+  every tensor N ways — governed by shape divisibility = **Decision 0** (section 5).
+- **D5 — graphs/MTP:** capture loops are already N-generic; what is pair-shaped are the CAPTURED KERNEL
+  ARGUMENTS (raw r_slot/x_slot pointers, kc.c-driven 2-term sums, VOCAB/2 argmax bases, f_peer) → multi-source
+  args + recapture. Cross-card ordering assumption widens: all N graphs must be resident at once; a delayed
+  launch stalls the others (unchanged risk, wider).
+- **D6 — device clamp (audit §1):** engine-side only and structural — `Card k[2]` + hardcoded `k[c].dev = c`
+  for c<2; ZERO `cudaGetDeviceCount` matches in src/. Strata passes all 3 cards (server.py:3756-3758) and a
+  layer-split value the engine swallows by design (q4e_serve.cpp:403); the server's start line
+  (server.py:9242) says something false for q4e. P2 scope: loud card-count error + reject manual
+  layer-split. Server-side changes = owner's call, not in P2.
 
-- **D1 — exchange topology:** host staging (Q4E_XCHG=host) is the uniform default for every leg. p2p stays an opt-in per-deployment choice for NVLink-confirmed legs only (owner sets the mode; engine does not auto-probe CanAccessPeer for safety decisions — the PHB crash lesson).
-- **D2 — card container:** `Card k[2]` (q4e.cu:940) becomes an N-sized container; every direct `k[0]`/`k[1]` reference becomes indexed/looped.
-- **D3 — slot/flag arrays:** `rs[2]`/`rf[2]`, flag offsets (`2*sb + 128*c`), and `(1-c)` complement indexing generalize to N arrays + a topology function. Leading candidate: all-to-all through host (each card publishes its partial to its own host slot; consumers read the N-1 slots they need). Ring is the alternative; the P0 audit dataflow map decides with evidence. Pre-registered default: all-to-all via host, unless the audit shows fold/argmax routing requires pairwise structure.
-- **D4 — placement:** layer distribution generalizes to N (40 layers → 14/13/13); per-card KV tier math adjusts (today: 11 layers host-tiered for the pair).
-- **D5 — graphs/MTP:** per-card CUDA graph loops → N; MTP drafter+verify multiplies exchanges per token — measured at N=3 (unverified risk).
-- **D6 — device parsing:** kill the silent clamp (split-3 evidence: `gpu [0,1,2]` → third device silently ignored, no error). P0 locates the clamp (engine side or Strata server.py side).
+## 4. Change surface
 
-## 4. Change surface (from 12-16 grep; P0 refines to file:line)
+Superseded by the audit's full inventory (NWAY-AUDIT.md §3, kinds D/L/C/A/S/H/M with file:line). Headlines:
+q4e.cu 88 pattern lines + semantic sites; q4e_pf_read.cuh 53 grep hits but [card][half] index confusion is the
+real shape; q4e_win.cuh/q4e_pf.cuh grep counts were false positives (`c1 - c0`, `dc < 256`) yet both carry
+large semantic pair logic (exchange kernels, sum orders, argmax, fold). Per-card H-widths (FFH, 4096/2048
+layouts, VOCAB/2) are baked into kernel launches — ~66 sites (audit).
 
-- `q4e.cu` (4524 L): `setup_exchange` 1176-1238 (CanAccessPeer 1180-81; host alloc `2*sb+256` mapped|portable 1190; c<2 slot loops 1197-1212 with `r_slot8=(1-c)*s8`, `x_flag=2*sb+128*c`, `r_slot=(1-c)*sb`, `r_flag=2*sb+128*(1-c)`; `rs[2]`/`rf[2]` 1217-18; `EnablePeerAccess(k[1-c])` 1222; `x_slot=rs[1-c]` 1234; `f_peer=k[1-c].f_own` fold 1238). c<2 loops at 999/1197/1205/1220/1229/1233. k[0]/k[1] refs at 1051, 1151-52, 2462, 2469, 2659, 2743, 2766, 2797-2809, 2846 (embed memcpys, layer walks, KV math, drafter).
-- `q4e_pf_read.cuh` (1113 L): **53 pair refs** — the read-side hotspot.
-- `q4e_win.cuh`: 1 ref. `q4e_pf.cuh`: 1 ref. `q4e_kern.cuh`, `q4e_fast.cuh`, `q4e_serve.cpp/hpp`: 0.
-- Device-parse location: unknown (no pair patterns in serve) — P0 question 1.
-- `q4e_mock.cpp` (245 L): CPU mock — P1 gate depends on its exchange coverage; P0 question 7.
+## 5. DECISION 0 — blocking owner ruling (audit §0.2, §9)
 
-## 5. Hard constraints
+The hard blocker: K-quant expert matrices hold exactly two 256-column super-blocks per row; `take_cols`
+requires whole blocks (q4e.cu:103, verified); expert down is column-split `c*FFH` with FFH=256 constexpr
+(q4e.cu:51, 685, verified). **512 columns split only 1 or 2 ways. No N>2 FF-split works for K-quant experts;
+N=4 fails too (128 columns).** Uneven splits fail the same whole-block check. Options:
 
-- **C1 — prod adjacency:** the live unit's exe IS `engine-q4e/build/q4e` inside the prod tree. Never rebuild in-tree; never touch prod `build/`; all builds land in the worktree. Prod tree read-only to every packet.
-- **C2 — git:** no pushes (repo is 1 ahead of origin/main). Commits with inline identity jasper / jasper046@codeofthegeeks.com. No AI co-author trailers.
-- **C3 — comment hygiene:** comments describe current state only (owner standing rule 2026-12-16).
-- **C4 — GPU discipline:** no engine runs/benches on edouble GPUs without an owner-approved window, unit stopped, and 0 MiB verified. Builds are CPU-only but heavy (6-10 min, ~3 GB RAM per build.sh; its warning about building beside a loaded engine does not apply at edouble's 121 GB RAM, but P5 benches always need the owner window).
-- **C5 — owner deploys:** nothing merges, deploys, or restarts. Hand-off = branch + report.
-- **C6 — packet discipline:** one contained task per hand-off; verify the delivery on disk before dispatching the next; fresh session per packet (no `--continue` across packets).
+- **0a — MoE split for N>2:** (i) expert-parallel: assign whole experts to cards (route/gather/down per
+  expert) — the natural N>2 design, dominant LOC (P2b estimate 1000-2500+, very high risk); (ii) re-quantize
+  the GGUF with smaller super-blocks — touches the model file, rejected as presumptive; (iii) abandon N>2
+  MoE: MoE stays on the 2-card pair, GPU3 gets non-MoE duty (sidecar/utility) — i.e. no 3-way serving.
+- **0b — KV-head policy:** attention has 2 KV heads (one per card at N=2). Over 3 cards: replicate, or run
+  attention on 2 cards, or split KV differently — needs a ruling.
+- **0c — GDN heads:** 16 key / 32 value → uneven 6/5/5 or 5/5/6 (no quant-block constraint; likely fine).
+- **0d — vocabulary:** 248320 → uneven N ranges; argmax merge generalizes (audit §4).
+- **0e — verification:** check the GGUF's per-tensor quant types against take_cols whole-blocks before
+  committing to any split.
 
 ## 6. Work packets (ledger — status updates commit with the packet)
 
-| pkt | goal | files | gate | status |
-|---|---|---|---|---|
-| P0 | Audit: dataflow map, clamp location, pair inventory (file:line), mock coverage, build recipe, change-surface estimates | read-only; writes only to scratch `nway-audit/` | NWAY-AUDIT.md on disk; every claim carries file:line | OPEN (dispatch first) |
-| P1 | Exchange core: N container, setup_exchange, slot/flag arrays, topology (D1-D3) | q4e.cu (+ mock) | worktree build clean (sm_70); mock tests pass; N=3 indexing unit checks | OPEN |
-| P2 | Device parsing + placement (D4, D6) | q4e_serve.cpp, q4e.cu init | N=3 parse/placement checks on CPU/mock; GPU load test only in owner window | OPEN |
-| P3 | Read-side kernels + fold (q4e_pf_read.cuh 53 refs, win/pf, f_peer) | kernels | build + mock pass | OPEN |
-| P4 | Graphs + MTP at N (D5) | q4e.cu graph/drafter paths | build + mock; exchange stress only in owner window | OPEN |
-| P5 | Bench + measurement plan execution | harness only | gates in section 7 | OPEN |
+| pkt | goal | est. LOC | risk | gate | status |
+|---|---|---|---|---|---|
+| Decision 0 | owner ruling on 0a-0e | 0 | blocking | ruling recorded here | OPEN (owner) |
+| P0 | audit: dataflow, clamp, inventory, mock coverage, build recipe, estimates | — | — | NWAY-AUDIT.md on disk; anchors spot-verified 12-16 | DONE (2 sessions; canonical = NWAY-AUDIT.md; session-b corroborates independently) |
+| P1 | exchange core: N container, setup_exchange N-way host layout, ~12 exchange kernels with N-1 sources + card-order sums, host merges, fan-out memcpys; extract topology/shard math into a CPU-testable header with golden N=2 pointer check + bit-order check (audit §7) | 450-650 | high | lands at N=2 BIT-IDENTICAL as refactor gate; build + mock + N=2/3/4 indexing tests | OPEN — held for Decision 0 + owner ack |
+| P2 | parsing + card-count gate: cudaGetDeviceCount, hard error != 2, --layer-split value rejected not swallowed | 40-80 | low | worktree build clean; mock + protocol tests pass; prod untouched | IN PROGRESS (dispatched 12-16) |
+| P2b | model sharding: load ranges (8*c, c*HD, c*FFH, VOCAB/2), per-card widths as runtime/templated, MoE rewrite per Decision 0, drafter vocab ranges | 1000-2500+ | very high | Decision 0, P1; per-kernel correctness | OPEN |
+| P3 | reader + fold: [2][2] arrays → [N][2], send/take/*_own/share_sel N-way, HCSPLIT ownership in N parts, k_pf_add N-way, READER HOST-STAGING MODE (D1 prerequisite, independently valuable at N=2 on PHB), fold N-way + host-capable option | 300-500 | high | build + mock; prefill perf in owner window | OPEN |
+| P4 | graphs + MTP: multi-source kernel args, recapture, draft_of/mprob Σ over N, #46 vs host-capable fold, diagnostics | 100-200 | medium | build + mock; stress in owner window | OPEN |
+| P5 | bench + measurement plan execution | harness only | — | gates in §7 | OPEN |
+
+Dependency chain: Decision 0 → P1 (N=2 bit-identical) → P2 → P2b → P3 → P4 → P5. P2 parallel with P1.
+Risk ranking: P2b ≫ P1 > P3 > P4 > P2 (audit §9).
 
 ## 7. Pre-registered decision gates (P5, owner-approved window)
 
 - **G1 correctness (hard):** 17*23 sanity exact; deterministic heads identical across 3 reps at temp 0.
-- **G2 decode:** ≥193 t/s (85% of the 227 baseline), 497-token prompt, 3 reps. Below → STOP and report honestly; no silent retuning.
-- **G3 prefill:** report vs the 1862 baseline + deep-context probe (64k prompt) as data; no hard gate (chunked path unverified at depth).
-- **G4 power/thermal:** peaks inside the 200 W caps, no throttling.
-- **G5 MTP:** on/off delta reported at N=3.
-- Anything better than pre-declared values is a FLAG for the owner, never silently adopted.
+- **G2 decode:** ≥193 t/s (85% of the 227 baseline), 497-token prompt, 3 reps. Config note: state which
+  fold/mode config the number came from (baseline = p2p+fold). Below gate → STOP and report honestly; no
+  silent retuning.
+- **G3 prefill:** report vs 1862 baseline + deep-context probe (64k) as data; no hard gate.
+- **G4 power/thermal:** peaks inside 200 W caps, no throttling.
+- **G5 MTP:** on/off delta at N=3; per-exchange fan-in latency reported (the real MTP risk, §2).
+- Anything better than pre-declared values = FLAG for owner, never silently adopted.
 
 ## 8. Risks / unverified
 
-- 3-way flag-sync latency per token could erode the ~5% gap (unmeasured).
-- MTP draft+verify exchange multiplication at N=3 (unmeasured).
-- Host staging at deep context 64k+ (bench covered a 497-token prefill only).
-- q4e_pf_read.cuh pair semantics (fold/argmax routing) may run deeper than the count suggests — P0 quantifies.
-- PHB-class crashes prove platform DMA can fault despite capability OK → D1 config-driven mode is the mitigation.
+- Shape divisibility (Decision 0) — blocking, quantified in §5.
+- 3-way flag-sync latency per token (fan-in over N-1 peers, slowest governs) — unmeasured.
+- Fold-off configurations change the perf composition of every number (§2 caveat).
+- Host staging at deep context 64k+ — bench covered 497-token prefill only.
+- Reader p2p leak on PHB-class legs until P3 lands — host-on-PHB unsafe meanwhile.
+- Bit-order at N>2: card-order sums mandatory; any deviation = silent bit drift.
+- Spin-wait residency: all N graphs must launch together; a delayed card stalls the rest (§3 D5).
+- nvcc/toolchain paths on edouble unverified (audit sandbox refused probes) — P2 records them.
 
 ## 9. Open questions for the owner
 
-- **Q1.** N ceiling: generalize to arbitrary N (vector container), or a fixed max (e.g. 4)? Plan assumes a vector with placement validating N against layer count.
-- **Q2.** If P5 G2 fails (decode < 193 t/s): kill the 3-way serving idea, or keep it as a capacity-only mode (Q8 quants / deep KV) at the measured slower speed?
-- **Q3.** Upstream: keep changes local (branch), or prepare a contribution for the upstream lineage? (Repo has an origin; push rules are the owner's call.)
+- **Q0 = Decision 0** (§5): MoE split strategy, KV-head policy, GDN heads, vocab. Blocking for P1-N3/P2b.
+- **Q1.** N ceiling: arbitrary N (vector) or fixed max (e.g. 4)? Interacts with 0a/0c.
+- **Q2.** If P5 G2 fails: kill 3-way serving, or keep capacity-only mode at measured speed?
+- **Q3.** Upstream: keep changes on the branch, or prepare a contribution?
+
+## 10. P0 incident note (for the record)
+
+The P0 audit ran as TWO claude sessions: the first dispatch's process survived a cleanup pkill whose pattern
+missed it (cmdline shows the ~/.local/bin/claude symlink, not the versions/ path), and the second dispatch
+found its deliverable name taken. Claude contained it by writing `NWAY-AUDIT.session-b.md` beside
+`NWAY-AUDIT.md` — the two independently reached the same conclusions (corroboration). Lesson recorded:
+pgrep/pkill patterns must match how the process ACTUALLY appears in cmdline, and echo text inside the same
+command can self-match pkill patterns (bracket-trick covers the pattern string only, not other literals).
