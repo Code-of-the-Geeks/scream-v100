@@ -411,6 +411,13 @@ ServeArgs parse_serve_args(int argc, char** argv) {
     return a;
 }
 
+void check_card_count(int visible) {
+    if (visible != 2)
+        throw std::runtime_error("q4e: " + std::to_string(visible) + " visible CUDA device" + (visible == 1 ? "" : "s") +
+                                 ", q4e needs exactly 2; N-way (more or fewer than 2 cards) is not yet supported. "
+                                 "Set CUDA_VISIBLE_DEVICES (Strata: the config's \"gpu\") to two cards");
+}
+
 GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width) {
     std::istringstream is(line);
     std::string cmd, word, ids, emb;

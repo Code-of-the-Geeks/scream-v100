@@ -967,6 +967,9 @@ struct Engine {
     }
 
     explicit Engine(const std::string& path) : g(path) {
+        int visible = 0;
+        CK(cudaGetDeviceCount(&visible));
+        check_card_count(visible);   // k[0], k[1] on CUDA ordinals 0 and 1: any other count is an error, not a silent pick
         tok_embd = &g.t("token_embd.weight");
         ple_tab = &g.t("per_layer_token_embd.weight");
         tok_data = tok_embd->data;

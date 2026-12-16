@@ -147,6 +147,8 @@ struct ServeArgs {
 };
 ServeArgs parse_serve_args(int argc, char** argv);
 bool wants_serve(int argc, char** argv);   // --serve among the arguments
+// the engine runs on exactly two cards, CUDA ordinals 0 and 1 of the visible ones: throws for any other visible count
+void check_card_count(int visible);
 
 // a request's sampling as Strata's server sends it (GEN keys); temperature 0: greedy
 struct Sampling {
