@@ -400,9 +400,12 @@ ServeArgs parse_serve_args(int argc, char** argv) {
         else if (k == "--conversation-cache-mib") a.cache_mib = num(val());
         else if (k == "--batch") a.batch = num(val());
         else if (k == "--vision") a.vision = true;
-        else if (k == "--layer-split")   // q4e splits every tensor of every layer across the cards: no layer placement to take
-            throw std::runtime_error("--layer-split " + (i + 1 < argc ? std::string(argv[i + 1]) : std::string("(no value)")) +
-                                     ": q4e has no layer split (every layer runs on both cards); remove it from the engine arguments");
+        else if (k == "--layer-split") {   // q4e splits every tensor of every layer across the cards: no layer placement to take
+            std::string v = val();   // consumed: Strata appends --layer-split auto on multi-GPU configs
+            if (v != "auto")
+                throw std::runtime_error("--layer-split " + v +
+                                         ": q4e has no layer split (every layer runs on both cards); 'auto' is accepted and ignored, manual values are not supported");
+        }
         else throw std::runtime_error("unknown argument " + k);
     }
     if (a.model.empty()) throw std::runtime_error("--native MODEL.gguf is required");
