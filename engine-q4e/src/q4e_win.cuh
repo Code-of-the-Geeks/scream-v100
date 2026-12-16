@@ -4704,35 +4704,46 @@ __global__ void k_w_argmax(const float* __restrict__ l, int n, int ld, int base,
     }
 }
 
-// the fold (the MTP layer right after a verify window, 5 Dec): each row's (value, index) of this card's half to the other card as two
-// 8-byte words tagged with the fold's number, then each row's token made as the host makes it (card 1's index when its value is
-// larger); a warp, a lane a row
-__global__ void k_fold_tok(const float* __restrict__ am, unsigned long long* peer, const unsigned long long* own, unsigned* cnt, int c, int T,
-                           int* __restrict__ tok) {
+// the fold (the MTP layer right after a verify window, 5 Dec): each row's (value, index) of this card's part of the vocabulary to
+// every other card as two 8-byte words tagged with the fold's number (po: its places, card to card or a host slot; topo::fold_at),
+// then each row's token made as the host makes it (card_pick over the cards in card order: a later card's index only when its value
+// is larger); a warp, a lane a row
+__global__ void k_fold_tok(const float* __restrict__ am, XPut8 po, XGet8 g, unsigned* cnt, int T, int* __restrict__ tok) {
     const int t = threadIdx.x;
     const unsigned k = cnt[0];
     const unsigned long long tag = (unsigned long long) (k + 1) << 32;
     if (t < T) {
         const float v = am[2 * t];
         const unsigned ix = __float_as_uint(am[2 * t + 1]);
-        unsigned long long* ps = peer + (size_t) (k % XR) * TMAX * 2;
-        ps[2 * t] = tag | __float_as_uint(v);
-        ps[2 * t + 1] = tag | ix;
-        const volatile unsigned long long* os = own + (size_t) (k % XR) * TMAX * 2;
-        unsigned long long a = os[2 * t], b = os[2 * t + 1];
-        const long long t0 = clock64();
-        while ((unsigned) (a >> 32) != k + 1 || (unsigned) (b >> 32) != k + 1) {
-            a = os[2 * t], b = os[2 * t + 1];
-            if (clock64() - t0 > 30000000000LL) {
-                printf("q4e: fold %u waits too long\n", k);
-                __trap();
-            }
+        const size_t w = topo::fold_at(k, t, XR, TMAX);
+#pragma unroll
+        for (int d = 0; d < NCMAX - 1; ++d) {
+            if (d >= po.n) break;
+            po.slot[d][w] = tag | __float_as_uint(v);
+            po.slot[d][w + 1] = tag | ix;
         }
-        const float vo = __uint_as_float((unsigned) a);
-        const int io = (int) (unsigned) b;
-        const float v0 = c == 0 ? v : vo, v1 = c == 0 ? vo : v;
-        const int i0 = c == 0 ? (int) ix : io, i1 = c == 0 ? io : (int) ix;
-        tok[t] = v1 > v0 ? i1 : i0;
+        float bv = 0.f;
+        int bi = 0;
+#pragma unroll
+        for (int q = 0; q < NCMAX; ++q) {
+            if (q >= g.nc) break;
+            if (q == g.c) {
+                card_pick(q, v, (int) ix, bv, bi);
+                continue;
+            }
+            const volatile unsigned long long* os = g.slot[q] + w;
+            unsigned long long a = os[0], b = os[1];
+            const long long t0 = clock64();
+            while ((unsigned) (a >> 32) != k + 1 || (unsigned) (b >> 32) != k + 1) {
+                a = os[0], b = os[1];
+                if (clock64() - t0 > 30000000000LL) {
+                    printf("q4e: fold %u waits too long\n", k);
+                    __trap();
+                }
+            }
+            card_pick(q, __uint_as_float((unsigned) a), (int) (unsigned) b, bv, bi);
+        }
+        tok[t] = bi;
     }
     __syncwarp();
     if (t == 0) cnt[0] = k + 1;

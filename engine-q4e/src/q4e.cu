@@ -377,9 +377,11 @@ struct Card {
     cudaGraphExec_t mexecL = nullptr, mexecL_t[TS + 1] = {};
     float* h_me = nullptr;
     float* h_mam = nullptr;
-    // the fold (the MTP layer right after a verify window, on the card): the argmax rows' exchange slots (this card's, the other's:
-    // XR x TMAX x 2 words), its count, each row's token, the token table through the mapping, the MTP layer's position
-    unsigned long long *f_own = nullptr, *f_peer = nullptr;
+    // the fold (the MTP layer right after a verify window, on the card): where the argmax rows' words go and where every other card's
+    // are read (rings of XR x TMAX x 2 words, topo::fold_bytes; setup_exchange), its count, each row's token, the token table through
+    // the mapping, the MTP layer's position
+    XPut8 fo{};
+    XGet8 fi{};
     unsigned* f_cnt = nullptr;
     int* f_tok = nullptr;
     int* h_ftok = nullptr;
@@ -837,8 +839,6 @@ void load_card(Card& k, const GgufMin& g) {
     k.m_am = dalloc(3 * TMAX);
     CK(cudaHostAlloc(&k.h_me, TMAX * N * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc(&k.h_mam, 3 * TMAX * 4, cudaHostAllocDefault));
-    CK(cudaMalloc(&k.f_own, (size_t) XR * TMAX * 2 * 8));
-    CK(cudaMemset(k.f_own, 0, (size_t) XR * TMAX * 2 * 8));
     CK(cudaMalloc(&k.f_cnt, 4));
     CK(cudaMalloc(&k.j_exp, TMAX * TOPK * 4));
     CK(cudaMalloc(&k.j_n, TMAX * TOPK * 4));
@@ -951,7 +951,8 @@ struct Engine {
     // They go where the slot's conversation goes (copy_slot, park_slot / unpark)
     std::vector<std::vector<Image>> sgeo = std::vector<std::vector<Image>>(1);
     bool p2p = false, use_graph = true;
-    bool fold_ok = false;   // the fold can run: card to card, the token table registered for the cards
+    bool fold_ok = false;   // the fold can run: its legs (fold_legs), the token table registered for the cards
+    bool fold_legs = false; // the fold's words placed: every leg card to card, or Q4E_FOLD=host (setup_exchange)
     pf::Reader* pf = nullptr;   // prompts of more than pf_min tokens: all but the last in chunks (nullptr: Q4E_PF=0)
     int pf_min = 32;
 
@@ -1019,7 +1020,8 @@ struct Engine {
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
         // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold)
         const char* fv = std::getenv("Q4E_FOLD");
-        if (p2p && nc == 2 && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
+        // (two cards: the host's draft merges after the fold read cards 0 and 1)
+        if (fold_legs && nc == 2 && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -1028,6 +1030,7 @@ struct Engine {
                     kc.d_tokt = (const uint8_t*) dp;
                 }
                 fold_ok = true;
+                if (!p2p) std::fprintf(stderr, "q4e: Q4E_FOLD=host: the fold's words through host memory on the host legs\n");
             } else {
                 cudaGetLastError();
                 std::fprintf(stderr, "q4e: the token table could not be page-locked: no fold\n");
@@ -1247,8 +1250,43 @@ struct Engine {
                 kc.xi8.slot[j] = (const unsigned long long*) at(pl.get8[j], c, dh8, r8);
             }
         }
-        if (p2p && nc == 2)
-            for (int c = 0; c < 2; ++c) k[c].f_peer = k[1 - c].f_own;   // the fold's argmax rows go straight to the other card
+        // the fold's words over the same legs: card to card into each card's fold region (a ring for every other card), through mapped
+        // host slots on the host legs, the latter only with Q4E_FOLD=host (opt-in: the fold over host memory is unmeasured)
+        fold_legs = p2p || fold_host();
+        if (!fold_legs) return;
+        const size_t fb = topo::fold_bytes(XR, TMAX);
+        uint8_t *fh[NCMAX] = {}, *fr[NCMAX] = {};
+        if (host) {
+            uint8_t* h;
+            CK(cudaHostAlloc((void**) &h, topo::host8_bytes(nc, fb), cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(h, 0, topo::host8_bytes(nc, fb));
+            for (int c = 0; c < nc; ++c) {
+                CK(cudaSetDevice(k[c].dev));
+                CK(cudaHostGetDevicePointer((void**) &fh[c], h, 0));
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            if (!legs.any_p2p(c)) continue;
+            CK(cudaSetDevice(k[c].dev));
+            CK(cudaMalloc(&fr[c], topo::recv_bytes(nc, fb)));
+            CK(cudaMemset(fr[c], 0, topo::recv_bytes(nc, fb)));
+        }
+        for (int c = 0; c < nc; ++c) {
+            const topo::CardPlan pl = topo::plan(legs, c, 0, fb);
+            Card& kc = k[c];
+            kc.fo = {}, kc.fi = {};
+            kc.fo.n = pl.nput;
+            for (int d = 0; d < pl.nput; ++d) kc.fo.slot[d] = (unsigned long long*) at(pl.put8[d], c, fh, fr);
+            kc.fi.nc = nc;
+            kc.fi.c = c;
+            for (int j = 0; j < nc; ++j)
+                if (j != c) kc.fi.slot[j] = (const unsigned long long*) at(pl.get8[j], c, fh, fr);
+        }
+    }
+    // Q4E_FOLD=host: the fold also over host legs (its words through mapped host memory); Q4E_FOLD=0: no fold
+    static bool fold_host() {
+        static const bool v = [] { const char* e = std::getenv("Q4E_FOLD"); return e && std::string(e) == "host"; }();
+        return v;
     }
 
     // a checkpoint of the recurrent states (GDN S and conv, PLE's history) after ck_pos tokens: a request that repeats or extends
@@ -2838,7 +2876,7 @@ struct Engine {
         if (fold)   // the rows' tokens, their embeddings, the h rows, the MTP layer's graph: no host step between
             for (auto& kc : k) {
                 CK(cudaSetDevice(kc.dev));
-                k_fold_tok<<<1, 32, 0, kc.st>>>(kc.w_am, kc.f_peer, kc.f_own, kc.f_cnt, kc.c, T, kc.f_tok);
+                k_fold_tok<<<1, 32, 0, kc.st>>>(kc.w_am, kc.fo, kc.fi, kc.f_cnt, T, kc.f_tok);
                 k_fold_emb<<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
                 CK(cudaMemcpyAsync(kc.m_h, kc.w_res, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, kc.st));
                 CK(cudaMemcpyAsync(kc.d_snap, kc.h_zero, 4, cudaMemcpyHostToDevice, kc.st));
@@ -3012,7 +3050,7 @@ struct Engine {
             const bool lg1 = pos0 + T >= QSA_LONG;   // the MTP rows' last position pos0 + T
             for (auto& kc : k) {
                 CK(cudaSetDevice(kc.dev));
-                k_fold_tok<<<1, 32, 0, kc.st>>>(kc.w_am, kc.f_peer, kc.f_own, kc.f_cnt, kc.c, T, kc.f_tok);
+                k_fold_tok<<<1, 32, 0, kc.st>>>(kc.w_am, kc.fo, kc.fi, kc.f_cnt, T, kc.f_tok);
                 k_fold_emb<<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
                 CK(cudaMemcpyAsync(kc.m_h, kc.w_res, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, kc.st));
                 *kc.h_pos1 = pos0 + 1;
