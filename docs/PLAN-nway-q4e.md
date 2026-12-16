@@ -1,8 +1,9 @@
-# PLAN — N-way exchange generalization for the q4e engine (v2)
+# PLAN — N-way exchange generalization for the q4e engine (v2.2)
 
-Status: v2 — corrected by the P0 audit (2026-12-16). P0 complete (dual-session, corroborated; canonical doc
-`~/myprojects/scratch/edouble-stage/nway-audit/NWAY-AUDIT.md`). **Decision 0 (owner ruling) blocks all N>2 code.**
-P2 dispatched; P1 held until Decision 0 + owner ack.
+Status: v2.2 — corrected by the P0 audit (2026-12-16). P0 complete (dual-session, corroborated; canonical doc
+`~/myprojects/scratch/edouble-stage/nway-audit/NWAY-AUDIT.md`). **Decision 0 ruled 2026-12-16 (option i): risk-ordered
+P1/P3/P4 first; P2b expert-parallel as worktree-only experiment promoted on measured numbers.**
+P2 done (fix-forward 0673030 verified, 17/17 CPU tests). P1 dispatched to Opus 2026-12-16 (owner go).
 
 Target board: edouble, 3x V100-SXM2-16GB (GPU0+1 NVLink NV6 pair; GPU2 adapter-mounted, PHB/SYS legs).
 Repo: ~/llmstuff/scream-p100-q4e — all work in worktree `~/llmstuff/scream-p100-q4e_wt`, branch `nway-exchange`;
@@ -97,10 +98,10 @@ N=4 fails too (128 columns).** Uneven splits fail the same whole-block check. Op
 
 | pkt | goal | est. LOC | risk | gate | status |
 |---|---|---|---|---|---|
-| Decision 0 | owner ruling on 0a-0e | 0 | blocking | ruling recorded here | EVIDENCE COMPLETE 12-16 (RESULTS-decision0-spike-2026-12-16.md): expert-parallel block-legal at file level; KV replication policy; fan-in +30-43%/exchange, system est ~215-220 t/s > G2 gate. AWAITING OWNER RULING |
+| Decision 0 | owner ruling on 0a-0e | 0 | blocking | ruling recorded here | EVIDENCE COMPLETE 12-16 (RESULTS-decision0-spike-2026-12-16.md): expert-parallel block-legal at file level; KV replication policy; fan-in +30-43%/exchange, system est ~215-220 t/s > G2 gate. RULING 12-16: option (i) — P1/P3/P4 first, P2b worktree-only experiment |
 | P0 | audit: dataflow, clamp, inventory, mock coverage, build recipe, estimates | — | — | NWAY-AUDIT.md on disk; anchors spot-verified 12-16 | DONE (2 sessions; canonical = NWAY-AUDIT.md; session-b corroborates independently) |
-| P1 | exchange core: N container, setup_exchange N-way host layout, ~12 exchange kernels with N-1 sources + card-order sums, host merges, fan-out memcpys; extract topology/shard math into a CPU-testable header with golden N=2 pointer check + bit-order check (audit §7) | 450-650 | high | lands at N=2 BIT-IDENTICAL as refactor gate; build + mock + N=2/3/4 indexing tests | OPEN — held for Decision 0 + owner ack |
-| P2 | parsing + card-count gate: cudaGetDeviceCount, hard error != 2, --layer-split value rejected not swallowed | 40-80 | low | worktree build clean; mock + protocol tests pass; prod untouched | IN PROGRESS (dispatched 12-16) |
+| P1 | exchange core: N container, setup_exchange N-way host layout, ~12 exchange kernels with N-1 sources + card-order sums, host merges, fan-out memcpys; extract topology/shard math into a CPU-testable header with golden N=2 pointer check + bit-order check (audit §7) | 450-650 | high | lands at N=2 BIT-IDENTICAL as refactor gate; build + mock + N=2/3/4 indexing tests | IN PROGRESS (owner go 12-16; Opus dispatch) |
+| P2 | parsing + card-count gate: cudaGetDeviceCount, hard error != 2, --layer-split value rejected not swallowed | 40-80 | low | worktree build clean; mock + protocol tests pass; prod untouched | DONE (0673030 fix-forward verified 12-16; 17/17 CPU tests) |
 | P2b | model sharding: load ranges (8*c, c*HD, c*FFH, VOCAB/2), per-card widths as runtime/templated, MoE rewrite per Decision 0, drafter vocab ranges | 1000-2500+ | very high | Decision 0, P1; per-kernel correctness | OPEN |
 | P3 | reader + fold: [2][2] arrays → [N][2], send/take/*_own/share_sel N-way, HCSPLIT ownership in N parts, k_pf_add N-way, READER HOST-STAGING MODE (D1 prerequisite, independently valuable at N=2 on PHB), fold N-way + host-capable option | 300-500 | high | build + mock; prefill perf in owner window | OPEN |
 | P4 | graphs + MTP: multi-source kernel args, recapture, draft_of/mprob Σ over N, #46 vs host-capable fold, diagnostics | 100-200 | medium | build + mock; stress in owner window | OPEN |
