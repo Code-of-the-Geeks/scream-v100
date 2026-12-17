@@ -25,7 +25,10 @@ NVML_H=$(dirname "$(dirname "$NVCC")")/include/nvml.h
 
 B=$HERE/build
 mkdir -p "$B"
-NV=("$NVCC" -O3 -std=c++17 -arch=sm_70 -ccbin "$HOSTCXX" -diag-suppress 177)
+# ARCH: the GPU target (sm_70 by default); ARCH=sm_61: Titan Xp and other GP102 cards (Q4E_TITAN: docs/Q4E.md, "Titan Xp");
+# Q4E_NVFLAGS: more nvcc flags
+TITAN=(); [ "${ARCH:-sm_70}" = sm_61 ] && TITAN=(-DQ4E_TITAN)
+NV=("$NVCC" -O3 -std=c++17 -arch=${ARCH:-sm_70} -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!

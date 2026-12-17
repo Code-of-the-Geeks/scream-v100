@@ -12,13 +12,153 @@
 // [take B] mix B, [take A] MoE A, [take B] MoE B. Half B's token mixer runs after half A's (the GDN states, the KV cache and PLE's
 // history go on from A).
 #pragma once
+#include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 
 #include "q4e_ep.cuh"
 #include "q4e_pf.cuh"
 
 namespace q4e {
 namespace pf {
+
+// ---------------------------------------------------------------- Q4E_READ_POWER (16 Dec 2026)
+// Q4E_READ_POWER=W[:MIN]: while a prompt read of MIN or more tokens (default 8192) runs, the cards' power limit is W watts. At 125 W
+// a P100 reading runs at ~1,122 MHz (power-bound) against 1,328 at 185 W: the 36k read took 1,724 -> 2,000 tok/s (7 Dec), the same
+// bits. Writing is bound by memory and gains little, so the limit goes back 2 s after the last long read ends (several reads in a
+// row keep it up). The limit before is read with nvidia-smi when a raised stretch begins (Q4E_READ_POWER_BASE, default 125, if it
+// gives nothing); a limit already at W or above is left alone. The command is
+// Q4E_READ_POWER_CMD W (default "sudo -n nvidia-smi -pl": password-less sudo, every NVIDIA card of the machine), run on a worker
+// thread, so a read never waits for it. Off without Q4E_READ_POWER.
+struct ReadPower {
+    int w = 0, min_tok = 8192, base_def = 125;
+    std::string cmd = "sudo -n nvidia-smi -pl";
+    std::mutex mu;
+    std::condition_variable cv;
+    int active = 0, applied = 0, base = 0;
+    std::chrono::steady_clock::time_point last_end{};
+    bool stop = false;
+    std::thread th;
+    static ReadPower& get() {
+        static ReadPower p;
+        return p;
+    }
+    ReadPower() {
+        const char* e = std::getenv("Q4E_READ_POWER");
+        if (!e || !*e) return;
+        w = std::atoi(e);
+        if (const char* c = std::strchr(e, ':')) min_tok = std::max(1, std::atoi(c + 1));
+        if (const char* b = std::getenv("Q4E_READ_POWER_BASE")) base_def = std::atoi(b);
+        if (const char* c = std::getenv("Q4E_READ_POWER_CMD")) cmd = c;
+        if (w <= 0) return;
+        std::fprintf(stderr, "q4e: Q4E_READ_POWER: %d W while reading %d+ tokens (%s)\n", w, min_tok, cmd.c_str());
+        th = std::thread([this] { loop(); });
+    }
+    ~ReadPower() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            stop = true, active = 0;
+        }
+        cv.notify_all();
+        th.join();
+    }
+    // the limit before a raised stretch is kept in a file while the stretch lasts: an engine killed mid-read leaves it for the next
+    // start, which sets that limit again
+    static std::string mark_path() { return "/dev/shm/q4e-read-power-" + std::to_string(getuid()); }
+    void at_start() {
+        if (w <= 0) return;
+        FILE* f = std::fopen(mark_path().c_str(), "r");
+        if (!f) return;
+        int b = 0;
+        if (std::fscanf(f, "%d", &b) != 1) b = 0;
+        std::fclose(f);
+        std::remove(mark_path().c_str());
+        if (b > 0) {
+            std::fprintf(stderr, "q4e: Q4E_READ_POWER: an engine stopped while reading left the limit raised; ");
+            apply(b);
+        }
+    }
+    static int limit_now() {
+        FILE* f = popen("nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits 2>/dev/null", "r");
+        if (!f) return 0;
+        char buf[64] = {};
+        const bool ok = std::fgets(buf, sizeof buf, f) != nullptr;
+        pclose(f);
+        return ok ? (int) std::lround(std::atof(buf)) : 0;
+    }
+    // keep > 0: raising, the limit to go back to written to the mark file first; 0: going back, the mark removed after
+    void apply(int watts, int keep = 0) {
+        if (keep > 0)
+            if (FILE* f = std::fopen(mark_path().c_str(), "w")) std::fprintf(f, "%d\n", keep), std::fclose(f);
+        const std::string c = cmd + " " + std::to_string(watts) + " > /dev/null 2>&1";
+        const int rc = std::system(c.c_str());
+        if (keep <= 0) std::remove(mark_path().c_str());
+        std::fprintf(stderr, "q4e: power limit %d W%s\n", watts, rc == 0 ? "" : " (the command failed)");
+    }
+    void loop() {
+        std::unique_lock<std::mutex> g(mu);
+        while (true) {
+            const bool want = active > 0 || std::chrono::steady_clock::now() - last_end < std::chrono::seconds(2);
+            if (stop && applied == 1 && base) {   // the engine ends: back to the limit before
+                const int b = base;
+                applied = 0;
+                g.unlock();
+                apply(b);
+                g.lock();
+            }
+            if (stop) return;
+            if (want && !applied) {
+                g.unlock();
+                int now = limit_now();
+                g.lock();
+                if (now <= 0) now = base_def;   // nvidia-smi gave nothing: the default limit to go back to
+                base = now;
+                applied = now < w ? 1 : -1;   // -1: the limit is at W or higher already, left alone
+                if (applied == 1) {
+                    const int b = base;
+                    g.unlock();
+                    apply(w, b);
+                    g.lock();
+                }
+            } else if (!want && applied) {
+                const int b = applied == 1 ? base : 0;
+                applied = 0;
+                if (b) {
+                    g.unlock();
+                    apply(b);
+                    g.lock();
+                }
+            }
+            if (active > 0 || !applied) cv.wait(g);
+            else cv.wait_for(g, std::chrono::milliseconds(500));
+        }
+    }
+    struct Hold {   // a read's stretch: raised while any hold of a long read is alive
+        bool on = false;
+        explicit Hold(int n) {
+            ReadPower& p = get();
+            if (p.w <= 0 || n < p.min_tok) return;
+            on = true;
+            {
+                std::lock_guard<std::mutex> g(p.mu);
+                ++p.active;
+            }
+            p.cv.notify_all();
+        }
+        ~Hold() {
+            if (!on) return;
+            ReadPower& p = get();
+            {
+                std::lock_guard<std::mutex> g(p.mu);
+                --p.active;
+                p.last_end = std::chrono::steady_clock::now();
+            }
+            p.cv.notify_all();
+        }
+    };
+};
 
 inline int g_cfg = 2, g_fold = 0, g_mbt = 32, g_qg = 8;   // dense tiles, f16 fold, expert tile slots, QSA attention blocks a token
 inline int g_qk = 2;   // k_pf_qsa's blocks a token (Q4E_PF_QK)
@@ -29,15 +169,23 @@ inline float g_hscale = 1.f;
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 template <class T>
-T* dmal(size_t n) {
+T* dmal(size_t n, const char* who = __builtin_FUNCTION()) {
     T* p;
-    CK(cudaMalloc(&p, (n ? n : 1) * sizeof(T)));
+    dev_malloc((void**) &p, (n ? n : 1) * sizeof(T), who);
     CK(cudaMemset(p, 0, (n ? n : 1) * sizeof(T)));
     return p;
 }
 
 template <class P, int NT, int RG, int RL, int TL>
 void run_gemm(const P& p, dim3 g, cudaStream_t st) {
+#ifdef Q4E_TITAN
+    if constexpr ((RG * RL + (NT / RG) * TL) * 256 <= 49152) {   // the f32 product (Q4E_PF32=0: the f16 one)
+        if (titan_pf32()) {
+            k_gemm32<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);
+            return;
+        }
+    }
+#endif
     if (g_fold == 1) k_gemm<P, NT, RG, RL, TL, 1><<<g, NT, 0, st>>>(p);
     else if (g_fold == 2) k_gemm<P, NT, RG, RL, TL, 2><<<g, NT, 0, st>>>(p);
     else k_gemm<P, NT, RG, RL, TL, 0><<<g, NT, 0, st>>>(p);
@@ -58,6 +206,9 @@ void kq_dispatch(int type, F&& f) {
         case T_Q4_K: f(std::integral_constant<int, T_Q4_K>{}); break;
         case T_Q5_K: f(std::integral_constant<int, T_Q5_K>{}); break;
         case T_Q6_K: f(std::integral_constant<int, T_Q6_K>{}); break;
+        case T_Q6_KX: f(std::integral_constant<int, T_Q6_KX>{}); break;   // the experts' Q6_K without the pad
+        case T_IQ3_S: f(std::integral_constant<int, T_IQ3_S>{}); break;   // UD-Q3_K_XL's gate/up experts
+        case T_IQ4_XS: f(std::integral_constant<int, T_IQ4_XS>{}); break;
         default: throw std::runtime_error("q4e-pf: experts of type " + std::to_string(type));
     }
 }
@@ -182,7 +333,11 @@ struct Bufs {
         };
         auto phase_m = [&](Carve& c) {
             rlog = c.get<float>(T * (NEXP + 1)); wsel = c.get<float>(T * 8); ye = c.get<float>(T * 8 * N); shgu = c.get<float>(T * 2 * w.shw);
+#ifdef Q4E_TITAN
+            ysh = c.get<float>(T * N); sel = c.get<int>(T * 8); list = c.get<int>(T * 8); tiles = c.get<int4>(T + NEXP);   /* tiles down to 8 slots */
+#else
             ysh = c.get<float>(T * N); sel = c.get<int>(T * 8); list = c.get<int>(T * 8); tiles = c.get<int4>(T * 8 / 16 + NEXP);
+#endif
             h = c.get<__half>(T * 8 * w.ffw); shh = c.get<__half>(T * w.shw);
         };
         {
@@ -376,7 +531,11 @@ struct Chunk {
                     if (!ga) return stage_copy(sg, L, s, pend, b0.st);
                     CK(cudaEventRecord(sg.freed, b0.st));
                     CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
+#ifdef Q4E_TITAN
+                    k_seg_list<<<1, QSA_SEG / 64, 0, sg.cs>>>(sg.need, s, sg.map[s & 1], sg.list[s & 1], sg.cnt + (s & 1));
+#else
                     k_seg_list<<<1, 1024, 0, sg.cs>>>(sg.need, s, sg.map[s & 1], sg.list[s & 1], sg.cnt + (s & 1));
+#endif
                     k_seg_gather<<<64, 256, 0, sg.cs>>>(L.kt.Kh, L.kt.Vh, sg.list[s & 1], sg.cnt + (s & 1), sg.K[s & 1], sg.V[s & 1]);
                     CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
                 };
@@ -477,7 +636,15 @@ struct Chunk {
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
+#ifdef Q4E_TITAN
+            const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
+            if (tsh == 1) k_gemm32<MoeGU<TY>, 128, 16, 8, 2><<<dim3(maxt, FFH / 64), 128, 0, b.st>>>(p);
+            else if (tsh == 2) k_gemm32<MoeGU<TY>, 64, 8, 8, 2><<<dim3(maxt, FFH / 32), 64, 0, b.st>>>(p);
+            else if (tsh == 3) k_gemm32<MoeGU<TY>, 64, 8, 8, 1><<<dim3(maxt, FFH / 32), 64, 0, b.st>>>(p);
+            else if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
+#else
             if (g_mbt == 16) run_gemm<MoeGU<TY>, 128, 32, 8, 4>(p, dim3(maxt, FFH / 128), b.st);
+#endif
             else if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
             else run_gemm<MoeGU<TY>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);
         });
@@ -498,7 +665,15 @@ struct Chunk {
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
+#ifdef Q4E_TITAN
+            const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
+            if (tsh == 1) k_gemm32<MoeDown<TY>, 128, 16, 8, 2><<<dim3(maxt, N / 128), 128, 0, b.st>>>(p);
+            else if (tsh == 2) k_gemm32<MoeDown<TY>, 64, 8, 8, 2><<<dim3(maxt, N / 64), 64, 0, b.st>>>(p);
+            else if (tsh == 3) k_gemm32<MoeDown<TY>, 64, 8, 8, 1><<<dim3(maxt, N / 64), 64, 0, b.st>>>(p);
+            else if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
+#else
             if (g_mbt == 16) run_gemm<MoeDown<TY>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
+#endif
             else if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
             else run_gemm<MoeDown<TY>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
         });
@@ -592,6 +767,7 @@ struct Reader {
     bool kid = false;   // two tiers: the cache the identity for this read so far (g_kid)
     std::vector<std::pair<std::string, cudaEvent_t>> marks;
     Reader(Engine& e, int tm, bool with_mtp) : en(e), TM(tm), mtp(with_mtp), nc(e.nc) {
+        ReadPower::get().at_start();   // Q4E_READ_POWER: a limit left at W by an engine that was killed mid-read goes back
         const int cap = (TM + 1) / 2 + 4;   // a half's rows at most
         for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
@@ -650,7 +826,8 @@ struct Reader {
                 }
                 b[c][0].stg = b[c][1].stg = &sg;
             }
-            // peer access on the card-to-card legs only (setup_exchange enabled them already); a host leg never reaches the peer APIs
+            // peer access on the card-to-card legs only (setup_exchange enabled them already); a host leg never reaches the peer APIs:
+            // Q4E_XCHG=host, an auto host pair, or a leg the P2P check or p2p_probe took through host memory stages its copies there
             for (int j = 0; j < nc; ++j) {
                 if (!en.legs.leg_p2p(c, j)) continue;
                 const cudaError_t pe = cudaDeviceEnablePeerAccess(en.k[j].dev, 0);
@@ -1149,6 +1326,7 @@ struct Reader {
     bool read(const int* ids, int n, int pos0, const std::function<bool(int)>& done = {}) {
         if ((int) en.hist.size() != pos0) throw std::runtime_error("q4e-pf: the prompt does not start at the conversation's end");
         if (pos0 + n + 1 > MAXPOS) throw std::runtime_error("q4e-pf: past the KV's positions");
+        ReadPower::Hold power_hold(n);   // Q4E_READ_POWER: the higher limit while a long read runs
         // the read's attention over the identity's rows only with Q4E_PF_KID=1 (6 Dec: QSA's attention at 36k took 86.2 us a token
         // that way against 75.2 over the staged segments); the windows read them either way
         static const bool kid_on = [] { const char* e = std::getenv("Q4E_PF_KID"); return e && std::string(e) == "1"; }();
@@ -1211,7 +1389,13 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     if (v && std::string(v) == "0") return nullptr;
     if (const char* e = std::getenv("Q4E_PF_QG")) g_qg = std::max(1, std::atoi(e));
     if (const char* e = std::getenv("Q4E_PF_QK")) g_qk = std::max(1, std::atoi(e));
+#ifdef Q4E_TITAN
+    if (const char* e = std::getenv("Q4E_PF_CFG")) g_cfg = std::max(1, std::min(3, std::atoi(e)));   // the dense tile shape
+#endif
     if (const char* e = std::getenv("Q4E_PF_MBT")) g_mbt = std::atoi(e) == 16 || std::atoi(e) == 64 ? std::atoi(e) : 32;   // expert tile slots
+#ifdef Q4E_TITAN
+    if (titan_pf32() && titan_moe_shape()) g_mbt = titan_moe_shape() == 3 ? 8 : 16;   // the f32 tiles' slots
+#endif
     size_t fr = SIZE_MAX, f0 = 0, t0 = 0;
     for (auto& kc : en.k) {
         CK(cudaSetDevice(kc.dev));
