@@ -419,6 +419,25 @@ static void auto_xchg() {
     group("auto exchange: NVLink pair at N=2 p2p, anything else host", r0, f0);
 }
 
+// Q4E_FOLD: unset or "host" the fold over host legs too, "0" no fold, any other value the fold only with every leg card to card
+static void fold_env() {
+    const int r0 = runs, f0 = fails;
+    expect(fold_host(nullptr) && fold_legs(nullptr, false) && fold_legs(nullptr, true) && !fold_off(nullptr),
+           "Q4E_FOLD unset: the fold over host legs too");
+    expect(fold_host("host") && fold_legs("host", false) && fold_legs("host", true) && !fold_off("host"),
+           "Q4E_FOLD=host: the fold over host legs too");
+    expect(!fold_host("0") && !fold_legs("0", false) && fold_off("0"), "Q4E_FOLD=0: no fold");
+    for (const char* v : {"", "1", "p2p", "HOST", "host ", "00", "off"})
+        expect(!fold_host(v) && !fold_off(v) && !fold_legs(v, false) && fold_legs(v, true),
+               std::string("Q4E_FOLD=") + v + ": the fold only with every leg card to card");
+    // the gate as the engine runs it: fold placed (fold_legs) and not switched off (fold_off)
+    auto runs_fold = [](const char* v, bool all_p2p) { return fold_legs(v, all_p2p) && !fold_off(v); };
+    expect(runs_fold(nullptr, false) && runs_fold(nullptr, true), "unset: the fold runs on host and card-to-card legs");
+    expect(!runs_fold("0", false) && !runs_fold("0", true), "0: the fold never runs");
+    expect(runs_fold("host", false) && runs_fold("host", true), "host: the fold runs on host and card-to-card legs");
+    group("Q4E_FOLD: fold_host / fold_off / fold_legs", r0, f0);
+}
+
 int main() {
     golden_n2();
     for (int nc = 2; nc <= NCMAX; ++nc)
@@ -433,6 +452,7 @@ int main() {
     auto_xchg();
     sums();
     argmax();
+    fold_env();
     std::printf("%d of %d checks passed\n", runs - fails, runs);
     return fails ? 1 : 0;
 }
