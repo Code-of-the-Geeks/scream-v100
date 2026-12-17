@@ -10,6 +10,7 @@
 // every other card, in card order without itself (recv_rank); a card pushes into each card-to-card peer's region.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -156,8 +157,9 @@ struct Topo {
     }
 };
 
-// Q4E_XCHG: unset or "host": every leg through host memory; "p2p": every leg card to card; "p2p:A-B,C-D": those legs card to card,
-// the others through host memory. Card to card is never assumed: it is the owner's setting a deployment. false and err on a bad value
+// Q4E_XCHG's values: null, "" or "host": every leg through host memory; "p2p": every leg card to card; "p2p:A-B,C-D": those legs
+// card to card, the others through host memory. false and err on a bad value. (The engine reads an unset Q4E_XCHG through
+// pick_legs: card to card on positive NVLink evidence only.)
 inline bool parse_legs(const char* s, int nc, Topo& t, std::string& err) {
     t = Topo{};
     t.nc = nc;
@@ -190,6 +192,112 @@ inline bool parse_legs(const char* s, int nc, Topo& t, std::string& err) {
     }
     return true;
 }
+
+// The pair's link as the engine's probe reads it (NVML, q4e.cu probe_pair): card to card is safe only over NVLink. A PCIe pair can
+// report peer access (cudaDeviceCanAccessPeer) and still fault under p2p (edouble GPU1-GPU2 over PHB), so peer access is no
+// evidence; the evidence is an active NVLink on each card whose far end is the other card.
+//
+// One query's outcome: OK; ABSENT (no such link on this card: NVML_ERROR_NOT_SUPPORTED / NVML_ERROR_INVALID_ARGUMENT); ERR (any
+// other failure)
+enum Rc { RC_OK, RC_ABSENT, RC_ERR };
+constexpr int NVL_MAX = 18;     // link indices a card is asked about (NVML_NVLINK_MAX_LINKS)
+constexpr int BUS_LEN = 32;     // a PCI bus id's buffer (NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE)
+struct LinkRead {               // link l of a card: its state, and for an active one the PCI bus id at its far end
+    Rc state = RC_ERR;
+    bool active = false;
+    Rc remote = RC_ERR;
+    char bus[BUS_LEN] = {};
+};
+struct Side {                   // one card of the pair: its PCI bus id (from CUDA), its NVML handle, its links
+    char bus[BUS_LEN] = {};
+    Rc handle = RC_ERR;
+    LinkRead l[NVL_MAX];
+};
+// the common PCIe ancestor of the pair (nvmlDeviceGetTopologyCommonAncestor), for the log and the class of a pair without NVLink
+enum Anc { ANC_UNKNOWN, ANC_SWITCH, ANC_PHB, ANC_NODE, ANC_SYS };
+struct PairProbe {
+    bool nvml = false;          // libnvidia-ml loaded and nvmlInit succeeded
+    Side a, b;
+    Anc anc = ANC_UNKNOWN;
+};
+// the pair's class: NVLINK only on positive evidence from both cards and no failed query; ABSENT-only queries and an ancestor give
+// the PCIe class; anything else UNKNOWN
+enum Link { LINK_UNKNOWN, LINK_NVLINK, LINK_SWITCH, LINK_PHB, LINK_NODE, LINK_SYS };
+inline const char* link_name(Link l) {
+    switch (l) {
+        case LINK_NVLINK: return "NVLink";
+        case LINK_SWITCH: return "PCIe switch";
+        case LINK_PHB: return "PCIe host bridge (PHB)";
+        case LINK_NODE: return "PCIe across host bridges (NODE)";
+        case LINK_SYS: return "the system interconnect (SYS)";
+        default: return "unknown";
+    }
+}
+// a PCI bus id, domain:bus:device.function in hex (CUDA writes a 4-digit domain, NVML an 8-digit one); false when it does not parse
+inline bool pci_parse(const char* s, unsigned long v[4]) {
+    if (!s) return false;
+    const char sep[4] = {':', ':', '.', '\0'};
+    for (int i = 0; i < 4; ++i) {
+        const char* d = s;
+        while (std::isxdigit((unsigned char) *d)) ++d;
+        if (d == s || d - s > 8 || *d != sep[i]) return false;
+        v[i] = std::strtoul(s, nullptr, 16);
+        s = d + (i < 3);
+    }
+    return true;
+}
+inline bool pci_ok(const char* x) {
+    unsigned long v[4];
+    return pci_parse(x, v);
+}
+// two PCI bus ids name the same function; false when either does not parse
+inline bool pci_same(const char* x, const char* y) {
+    unsigned long p[4], q[4];
+    return pci_parse(x, p) && pci_parse(y, q) && p[0] == q[0] && p[1] == q[1] && p[2] == q[2] && p[3] == q[3];
+}
+// the active links of card s whose far end is the card at bus far; false when a query of s failed (its handle, a state, an active
+// link's far end)
+inline bool side_links(const Side& s, const char* far, int& n) {
+    n = 0;
+    if (s.handle != RC_OK) return false;
+    for (const LinkRead& l : s.l) {
+        if (l.state == RC_ABSENT) continue;
+        if (l.state != RC_OK) return false;
+        if (!l.active) continue;
+        if (l.remote != RC_OK) return false;
+        if (pci_same(l.bus, far)) ++n;
+    }
+    return true;
+}
+inline Link classify(const PairProbe& p, int* nab = nullptr, int* nba = nullptr) {
+    int x = 0, y = 0;
+    const bool ok = p.nvml && pci_ok(p.a.bus) && pci_ok(p.b.bus) && !pci_same(p.a.bus, p.b.bus) &&
+                    side_links(p.a, p.b.bus, x) && side_links(p.b, p.a.bus, y);
+    if (nab) *nab = x;
+    if (nba) *nba = y;
+    if (!ok) return LINK_UNKNOWN;
+    if (x > 0 && y > 0) return LINK_NVLINK;
+    if (x > 0 || y > 0) return LINK_UNKNOWN;   // one card sees the link, the other not
+    switch (p.anc) {
+        case ANC_SWITCH: return LINK_SWITCH;
+        case ANC_PHB: return LINK_PHB;
+        case ANC_NODE: return LINK_NODE;
+        case ANC_SYS: return LINK_SYS;
+        default: return LINK_UNKNOWN;
+    }
+}
+
+// the engine's legs: an explicit Q4E_XCHG (env set, even to "") through parse_legs unchanged (p2p on a PCIe pair is the operator's
+// choice); an unset one is auto: two cards whose link (cards 0 and 1, classify) is NVLINK take the legs of Q4E_XCHG=p2p, every other
+// case (another class, an unknown or failed probe, three or more cards) the host legs. autod: the auto rule chose. false and err as
+// parse_legs
+inline bool pick_legs(const char* env, int nc, Link pair01, Topo& t, bool& autod, std::string& err) {
+    autod = env == nullptr;
+    if (!autod) return parse_legs(env, nc, t, err);
+    return parse_legs(nc == 2 && pair01 == LINK_NVLINK ? "p2p" : "host", nc, t, err);
+}
+// whether pick_legs reads the pair's link (the probe runs only then)
+inline bool pick_probes(const char* env, int nc) { return env == nullptr && nc == 2; }
 
 // the host block's layout
 inline size_t host_bytes(int nc, size_t sb) { return (size_t) nc * sb + (size_t) 128 * nc; }

@@ -217,6 +217,206 @@ static void argmax() {
     group("argmax merge: strict > from card 0, ties to the lowest card", r0, f0);
 }
 
+// the pair probe as the engine fills it (q4e.cu probe_pair): bus ids as CUDA writes them on the cards, as NVML on the far ends
+static void set_bus(char* d, const char* s) { std::snprintf(d, BUS_LEN, "%s", s); }
+static Side side(const char* bus, int nlinks, const char* far, int nvl = 6) {
+    Side s;
+    set_bus(s.bus, bus);
+    s.handle = RC_OK;
+    for (int l = 0; l < NVL_MAX; ++l) {
+        LinkRead& r = s.l[l];
+        if (l >= nvl) {
+            r.state = RC_ABSENT;   // past the card's links: NVML_ERROR_INVALID_ARGUMENT
+            continue;
+        }
+        r.state = RC_OK;
+        r.active = l < nlinks;
+        if (r.active) {
+            r.remote = RC_OK;
+            set_bus(r.bus, far);
+        }
+    }
+    return s;
+}
+static Side pcie_only(const char* bus) {   // a card without NVLink: every link NVML_ERROR_NOT_SUPPORTED
+    Side s;
+    set_bus(s.bus, bus);
+    s.handle = RC_OK;
+    for (LinkRead& r : s.l) r.state = RC_ABSENT;
+    return s;
+}
+static std::string nvml_bus(const char* cuda) { return std::string("0000") + cuda; }   // 0000:04:00.0 -> 00000000:04:00.0
+static PairProbe pair(Side a, Side b, Anc anc) {
+    PairProbe p;
+    p.nvml = true;
+    p.a = a;
+    p.b = b;
+    p.anc = anc;
+    return p;
+}
+// what pick_legs makes of Q4E_XCHG (env, nullptr = unset) for nc cards over the pair's link: 'p' every leg card to card, 'h' every
+// leg through host memory, 'm' mixed, 'e' an error
+static char pick(const char* env, int nc, Link l, bool* autod = nullptr) {
+    Topo t;
+    std::string e;
+    bool a = false;
+    if (!pick_legs(env, nc, l, t, a, e)) return e.find("Q4E_XCHG") != std::string::npos ? 'e' : '?';
+    if (autod) *autod = a;
+    return t.all_p2p() ? 'p' : t.some_p2p() ? 'm' : 'h';
+}
+
+// edouble (the 12-16 pair-exchange probe): GPU0-GPU1 an NVLink bridge (NV6), GPU1-GPU2 PHB (p2p faults), GPU0-GPU2 SYS. The bus
+// ids are illustrative (the classes and the outcome are the record); a topology change shows here first
+static const char* const EB[3] = {"0000:04:00.0", "0000:05:00.0", "0000:84:00.0"};
+static PairProbe edouble(int a, int b) {
+    const bool nv = (a == 0 && b == 1) || (a == 1 && b == 0);
+    const std::string fa = nvml_bus(EB[b]), fb = nvml_bus(EB[a]);
+    // GPU0 and GPU1 carry the bridge's links; GPU2 has none
+    auto mk = [&](int c, const std::string& far) { return c == 2 ? pcie_only(EB[c]) : side(EB[c], nv ? 6 : 0, far.c_str()); };
+    const bool sys = a == 2 ? b == 0 : b == 2 && a == 0;
+    return pair(mk(a, fa), mk(b, fb), nv ? ANC_PHB : sys ? ANC_SYS : ANC_PHB);
+}
+
+static void auto_xchg() {
+    const int r0 = runs, f0 = fails;
+    // the edouble pairs, both card orders
+    for (int o = 0; o < 2; ++o) {
+        const int x = o ? 1 : 0, y = o ? 0 : 1;
+        expect(classify(edouble(x, y)) == LINK_NVLINK, "edouble GPU0-GPU1: NVLink");
+        expect(pick(nullptr, 2, classify(edouble(x, y))) == 'p', "edouble GPU0-GPU1, N=2, unset: p2p");
+        const int p = o ? 2 : 1, q = o ? 1 : 2;
+        expect(classify(edouble(p, q)) == LINK_PHB, "edouble GPU1-GPU2: PHB");
+        expect(pick(nullptr, 2, classify(edouble(p, q))) == 'h', "edouble GPU1-GPU2, N=2, unset: host");
+        const int u = o ? 2 : 0, v = o ? 0 : 2;
+        expect(classify(edouble(u, v)) == LINK_SYS, "edouble GPU0-GPU2: SYS");
+        expect(pick(nullptr, 2, classify(edouble(u, v))) == 'h', "edouble GPU0-GPU2, N=2, unset: host");
+    }
+    int nab = -1, nba = -1;
+    classify(edouble(0, 1), &nab, &nba);
+    expect(nab == 6 && nba == 6, "edouble GPU0-GPU1: 6 links each way");
+    // three cards: host whatever the pair (no auto card to card at N >= 3)
+    for (Link l : {LINK_NVLINK, LINK_PHB, LINK_SYS, LINK_UNKNOWN}) {
+        expect(pick(nullptr, 3, l) == 'h', std::string("edouble GPU0-GPU1-GPU2, unset: host over ") + link_name(l));
+        expect(pick(nullptr, 4, l) == 'h', std::string("N=4, unset: host over ") + link_name(l));
+    }
+    // the decision matrix: unset is auto, any set value (even "") goes through parse_legs unchanged
+    bool a = false;
+    expect(pick(nullptr, 2, LINK_NVLINK, &a) == 'p' && a, "NVLink, N=2, unset: p2p (auto)");
+    for (Link l : {LINK_UNKNOWN, LINK_SWITCH, LINK_PHB, LINK_NODE, LINK_SYS}) {
+        a = false;
+        expect(pick(nullptr, 2, l, &a) == 'h' && a, std::string("N=2, unset over ") + link_name(l) + ": host (auto)");
+    }
+    for (Link l : {LINK_NVLINK, LINK_UNKNOWN, LINK_PHB, LINK_SYS}) {
+        a = true;
+        expect(pick("host", 2, l, &a) == 'h' && !a, std::string("Q4E_XCHG=host over ") + link_name(l) + ": host");
+        expect(pick("", 2, l) == 'h', std::string("Q4E_XCHG= (empty) over ") + link_name(l) + ": host");
+        expect(pick("p2p", 2, l, &a) == 'p' && !a, std::string("Q4E_XCHG=p2p over ") + link_name(l) + ": p2p (the operator's choice)");
+        expect(pick("p2p", 3, l) == 'p' && pick("p2p:1-2", 3, l) == 'm', std::string("explicit p2p at N=3 over ") + link_name(l));
+        for (const char* bad : {"nvlink", "P2P", "auto", "p2p:0-0", "p2p:"})
+            expect(pick(bad, 2, l) == 'e', std::string("rejected: ") + bad + " over " + link_name(l));
+    }
+    for (Link l : {LINK_NVLINK, LINK_PHB, LINK_UNKNOWN}) {
+        Topo t, u;
+        std::string e1, e2;
+        bool d = false;
+        for (const char* v : {"host", "", "p2p", "p2p:0-1", "p2p:0-1,1-2", "bad", "p2p:9-1"}) {
+            const bool r1 = pick_legs(v, 3, l, t, d, e1), r2 = parse_legs(v, 3, u, e2);
+            expect(r1 == r2 && e1 == e2 && (!r1 || t.same(u)), std::string("explicit == parse_legs: ") + v);
+        }
+    }
+    expect(pick_probes(nullptr, 2) && !pick_probes(nullptr, 3) && !pick_probes(nullptr, 4) && !pick_probes("p2p", 2) &&
+               !pick_probes("host", 2) && !pick_probes("", 2),
+           "the probe runs only for an unset Q4E_XCHG at N=2");
+
+    // probe failures: every one gives UNKNOWN (host), never NVLINK
+    const PairProbe good = edouble(0, 1);
+    auto nv = [&](const PairProbe& p) { return classify(p) == LINK_NVLINK; };
+    auto host = [&](const PairProbe& p, const char* what) {
+        expect(classify(p) == LINK_UNKNOWN && pick(nullptr, 2, classify(p)) == 'h', std::string("probe: ") + what + " -> host");
+    };
+    expect(nv(good), "probe: the good pair is NVLink");
+    {
+        PairProbe p = good;
+        p.nvml = false;
+        host(p, "NVML unavailable");
+    }
+    host(PairProbe{}, "nothing read");
+    for (int s = 0; s < 2; ++s) {
+        const char* w = s ? " (card 1)" : " (card 0)";
+        auto at = [&](PairProbe& p) -> Side& { return s ? p.b : p.a; };
+        PairProbe p = good;
+        at(p).handle = RC_ERR;
+        host(p, (std::string("handle query fails") + w).c_str());
+        p = good;
+        at(p).handle = RC_ABSENT;
+        host(p, (std::string("no handle") + w).c_str());
+        for (int l : {0, 5, 6, NVL_MAX - 1}) {
+            p = good;
+            at(p).l[l].state = RC_ERR;
+            host(p, (std::string("link state query fails, link ") + std::to_string(l) + w).c_str());
+        }
+        p = good;
+        at(p).l[2].remote = RC_ERR;
+        host(p, (std::string("far-end query fails") + w).c_str());
+        p = good;
+        at(p).l[2].remote = RC_ABSENT;
+        host(p, (std::string("far end absent on an active link") + w).c_str());
+        p = good;
+        for (int l = 0; l < NVL_MAX; ++l) at(p).l[l] = LinkRead{};
+        host(p, (std::string("links never read (partial data)") + w).c_str());
+        p = good;
+        for (int l = 3; l < NVL_MAX; ++l) at(p).l[l] = LinkRead{};
+        host(p, (std::string("links read part way (partial data)") + w).c_str());
+        p = good;
+        for (int l = 0; l < 6; ++l) at(p).l[l].active = false;
+        host(p, (std::string("one card sees the link, the other not") + w).c_str());
+        p = good;
+        for (int l = 0; l < 6; ++l) set_bus(at(p).l[l].bus, "00000000:84:00.0");
+        host(p, (std::string("links to a third card only") + w).c_str());
+        p = good;
+        for (int l = 0; l < 6; ++l) set_bus(at(p).l[l].bus, "");
+        host(p, (std::string("far end bus id empty") + w).c_str());
+        p = good;
+        for (int l = 0; l < 6; ++l) set_bus(at(p).l[l].bus, "garbage");
+        host(p, (std::string("far end bus id garbage") + w).c_str());
+        p = good;
+        set_bus(at(p).bus, "");
+        host(p, (std::string("own bus id missing") + w).c_str());
+        p = good;
+        set_bus(at(p).bus, "04:00");
+        host(p, (std::string("own bus id malformed") + w).c_str());
+    }
+    {
+        PairProbe p = good;   // one active link each way is enough evidence; the rest of the links absent or idle
+        for (int l = 1; l < 6; ++l) p.a.l[l].active = p.b.l[l].active = false;
+        expect(nv(p), "probe: one active link each way: NVLink");
+        p = good;
+        set_bus(p.b.bus, EB[0]);
+        host(p, "both cards the same bus id");
+        p = good;   // links to the other card plus links elsewhere (an NVSwitch, a third card) still count the pair's
+        set_bus(p.a.l[5].bus, "00000000:84:00.0");
+        expect(nv(p), "probe: some links elsewhere, some to the peer: NVLink");
+        p = good;   // an ancestor does not matter once both cards show the link
+        p.anc = ANC_UNKNOWN;
+        expect(nv(p), "probe: NVLink with no ancestor read");
+        PairProbe q = edouble(1, 2);
+        q.anc = ANC_UNKNOWN;
+        host(q, "PCIe pair, ancestor query fails");
+        q = edouble(1, 2);
+        q.b.handle = RC_ERR;
+        host(q, "PCIe pair, a handle fails");
+    }
+    // the bus ids: CUDA's 4-digit domain against NVML's 8-digit one, case, other functions
+    expect(pci_same("0000:04:00.0", "00000000:04:00.0") && pci_same("0000:0a:00.0", "00000000:0A:00.0"), "pci: domain width, case");
+    expect(!pci_same("0000:04:00.0", "0000:04:00.1") && !pci_same("0000:04:00.0", "0000:05:00.0") &&
+               !pci_same("0001:04:00.0", "0000:04:00.0"),
+           "pci: function, bus, domain differ");
+    expect(!pci_ok("") && !pci_ok(nullptr) && !pci_ok("04:00.0") && !pci_ok("0000:04:00") && !pci_ok("0000:04:00.0 ") &&
+               !pci_ok("0000::00.0") && !pci_ok("000000000:04:00.0") && !pci_same("", ""),
+           "pci: malformed ids rejected");
+    group("auto exchange: NVLink pair at N=2 p2p, anything else host", r0, f0);
+}
+
 int main() {
     golden_n2();
     for (int nc = 2; nc <= NCMAX; ++nc)
@@ -228,6 +428,7 @@ int main() {
         }
     layout_n34();
     parsing();
+    auto_xchg();
     sums();
     argmax();
     std::printf("%d of %d checks passed\n", runs - fails, runs);
