@@ -588,11 +588,15 @@ struct Chunk {
         attn_qsa(bs, Ts, p0s, nb, G);
         for (int i = 0; i < nb; ++i) attn_post(*bs[i], G, Ts[i], p0s[i], true);
     }
+    // a group without query heads on this card writes no attention output: part is zeroed and a second group adds onto it
     static void attn(Bufs& b, const Layer& L, int T, int pos0) {
         attn_pre(b, L, T, pos0);
         Bufs* bs[1] = {&b};
-        attn_qsa(bs, &T, &pos0, 1, L);
-        attn_post(b, L, T, pos0);
+        if (L.live) {
+            attn_qsa(bs, &T, &pos0, 1, L);
+            attn_post(b, L, T, pos0);
+        } else
+            CK(cudaMemsetAsync(b.part, 0, (size_t) T * N * 4, b.st));
         if (L.kv2) attn_kv2(bs, &T, &pos0, 1, *L.kv2);
     }
     // the router, the grouping, the experts and the shared expert: part = the MoE's partial sum (mixed already there)
@@ -1230,8 +1234,10 @@ struct Reader {
                 if (split_sel()) share_sel(en.k[0].L[il], ps);
                 for (int c = 0; c < nc; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
+                    const Layer& L = en.k[c].L[il];
+                    if (!L.live) continue;
                     Bufs* bs[2] = {&b[c][0], &b[c][1]};
-                    Chunk::attn_qsa(bs, hlen, ps, 2, en.k[c].L[il], pre);
+                    Chunk::attn_qsa(bs, hlen, ps, 2, L, pre);
                 }
                 if (timing) cover(en.k[0].L[il], ps);
                 // a second KV head's group (three cards: Layer::kv2) after both halves' first-group outputs, before their exchanges
@@ -1239,7 +1245,11 @@ struct Reader {
                 for (int h = 0; h < nh; ++h) {
                     for (int c = 0; c < nc; ++c) {
                         CK(cudaSetDevice(en.k[c].dev));
-                        Chunk::attn_post(b[c][h], en.k[c].L[il], hlen[h], ps[h]);
+                        const Layer& L = en.k[c].L[il];
+                        if (L.live)
+                            Chunk::attn_post(b[c][h], L, hlen[h], ps[h]);
+                        else
+                            CK(cudaMemsetAsync(b[c][h].part, 0, (size_t) hlen[h] * N * 4, b[c][h].st));
                     }
                     if (!g2) sf ? send_own(h, hlen[h]) : send(h, hlen[h]);
                 }
