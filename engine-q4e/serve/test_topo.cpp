@@ -393,6 +393,8 @@ static void auto_xchg() {
         p = good;
         set_bus(p.b.bus, EB[0]);
         host(p, "both cards the same bus id");
+        p = pair(side(EB[0], 6, nvml_bus(EB[0]).c_str()), side(EB[0], 6, nvml_bus(EB[0]).c_str()), ANC_PHB);
+        host(p, "one card twice, its links to itself");
         p = good;   // links to the other card plus links elsewhere (an NVSwitch, a third card) still count the pair's
         set_bus(p.a.l[5].bus, "00000000:84:00.0");
         expect(nv(p), "probe: some links elsewhere, some to the peer: NVLink");
