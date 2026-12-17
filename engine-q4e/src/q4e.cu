@@ -1868,7 +1868,7 @@ struct Engine {
     shard::Map smap;   // each card's part of the model (its heads, experts, FF rows, vocabulary)
     bool p2p = false, use_graph = true;
     bool fold_ok = false;   // the fold can run: its legs (fold_legs), the token table registered for the cards
-    bool fold_legs = false; // the fold's words placed: every leg card to card, or Q4E_FOLD=host (setup_exchange)
+    bool fold_legs = false; // the fold's words placed: every leg card to card, or host legs too (topo::fold_legs; setup_exchange)
     // the fold's token rows to f32 on the card (k_fold_emb: IQ4_NL, or Q6_K for UD-Q5_K_XL's table)
     void fold_emb(Card& kc, int T) {
         if (tok_embd->type == G_Q6_K) k_fold_emb<true><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
@@ -1953,8 +1953,7 @@ struct Engine {
         // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold).
         // Its row reader takes IQ4_NL (Unsloth) and Q6_K (Unsloth's UD-Q5_K_XL, 12 Dec); another table (ggml-org's Q4_K token_embd):
         // no fold
-        const char* fv = std::getenv("Q4E_FOLD");
-        if (fold_legs && tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K) && !(fv && std::string(fv) == "0")) {
+        if (fold_legs && tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K) && !topo::fold_off(std::getenv("Q4E_FOLD"))) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -1963,7 +1962,7 @@ struct Engine {
                     kc.d_tokt = (const uint8_t*) dp;
                 }
                 fold_ok = true;
-                if (!p2p) std::fprintf(stderr, "q4e: Q4E_FOLD=host: the fold's words through host memory on the host legs\n");
+                if (!p2p) std::fprintf(stderr, "q4e: the fold's words through host memory on the host legs (Q4E_FOLD=0: no fold)\n");
             } else {
                 cudaGetLastError();
                 std::fprintf(stderr, "q4e: the token table could not be page-locked: no fold\n");
@@ -2217,8 +2216,8 @@ struct Engine {
             }
         }
         // the fold's words over the same legs: card to card into each card's fold region (a ring for every other card), through mapped
-        // host slots on the host legs, the latter only with Q4E_FOLD=host (opt-in: the fold over host memory is unmeasured)
-        fold_legs = p2p || fold_host();
+        // host slots on the host legs (the default, measured bit-identical at cost ~0 in the G1 window 12-17; topo::fold_host)
+        fold_legs = topo::fold_legs(std::getenv("Q4E_FOLD"), p2p);
         if (!fold_legs) return;
         const size_t fb = topo::fold_bytes(XR, TMAX);
         uint8_t *fh[NCMAX] = {}, *fr[NCMAX] = {};
@@ -2248,11 +2247,6 @@ struct Engine {
             for (int j = 0; j < nc; ++j)
                 if (j != c) kc.fi.slot[j] = (const unsigned long long*) at(pl.get8[j], c, fh, fr);
         }
-    }
-    // Q4E_FOLD=host: the fold also over host legs (its words through mapped host memory); Q4E_FOLD=0: no fold
-    static bool fold_host() {
-        static const bool v = [] { const char* e = std::getenv("Q4E_FOLD"); return e && std::string(e) == "host"; }();
-        return v;
     }
 
     // a checkpoint of the recurrent states (GDN S and conv, PLE's history) after ck_pos tokens: a request that repeats or extends
@@ -5206,9 +5200,9 @@ class Served : public ServeEngine {
         pend.on = false;   // the one conversation's pending pairs (a slot's prompt read) are not caught up in a batched window
         d0 = -1;
         // the draft layer after the window: on the cards right after it (the fold), or, where the fold cannot run (en.fold_ok false:
-        // a host leg without Q4E_FOLD=host, Q4E_FOLD=0, the token table not page-locked), over the kept rows in batch_commit, as the
-        // one conversation's catch-up (issue #46: the window threw "no fold here" and the engine ended as soon as two conversations
-        // decoded at once)
+        // Q4E_FOLD=0, a host leg with Q4E_FOLD set to another value than host, the token table not page-locked), over the kept rows
+        // in batch_commit, as the one conversation's catch-up (issue #46: the window threw "no fold here" and the engine ended as soon
+        // as two conversations decoded at once)
         fold = fold && mtp;
         vcu = fold && !en.fold_ok;
         fold = fold && en.fold_ok;

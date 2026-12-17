@@ -357,6 +357,12 @@ inline CardPlan plan(const Topo& t, int c, size_t sb, size_t s8) {
 inline size_t fold_bytes(int xr, int tmax) { return (size_t) xr * tmax * 2 * 8; }
 // row t's first word of fold k in a source's ring (the index the second word after it)
 Q4E_HD size_t fold_at(unsigned k, int t, int xr, int tmax) { return (size_t) (k % xr) * tmax * 2 + 2 * t; }
+// Q4E_FOLD, the fold's legs: unset or "host" the fold's words also over the host legs, through mapped host memory (bit-identical,
+// cost ~0: G1 window 12-17); "0" no fold (fold_off); any other value the fold only when every leg goes card to card
+inline bool fold_host(const char* env) { return env == nullptr || std::string(env) == "host"; }
+inline bool fold_off(const char* env) { return env != nullptr && std::string(env) == "0"; }
+// whether the fold's words are placed (setup_exchange): every leg card to card, or host legs that fold_host takes
+inline bool fold_legs(const char* env, bool all_p2p) { return all_p2p || fold_host(env); }
 
 // the chunked reader (q4e_pf_read.cuh): a half of T rows moves between the cards over every leg as the exchange does, card to card
 // (cudaMemcpyPeerAsync) on the card-to-card legs only; over a host leg the source card copies its rows into page-locked host memory
