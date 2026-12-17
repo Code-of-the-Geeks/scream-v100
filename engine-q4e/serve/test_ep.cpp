@@ -211,6 +211,97 @@ static void picks() {
     }
     group("expert-parallel picks, combine order, shared once", r0, f0);
 }
+// repeated picks (a router whose logits are all NaN picks expert 0 eight times): ep_order ranks equal experts by their place in
+// sel, so every held pick has its own rank and slot[0 .. n) is written; ep_pick's lsel / lw likewise
+static void dup_picks() {
+    const int r0 = runs, f0 = fails;
+    constexpr int SENT = -12345;
+    const Map mp3 = map_of(3);
+    // the slots ep_order gave: n as wanted, slot[0 .. n) each in [0, k), each pick once, no sentinel left, == want
+    auto order_case = [&](const char* name, const int (&sel)[8], int c, const std::vector<int>& want) {
+        const Widths w = widths(mp3, c);
+        int slot[8];
+        std::fill(slot, slot + 8, SENT);
+        const int n = ep_order(sel, 8, w.e0, w.ne, slot);
+        bool in = n == (int) want.size(), seen[8] = {};
+        for (int i = 0; in && i < n; ++i) {
+            in &= slot[i] != SENT && slot[i] >= 0 && slot[i] < 8 && !seen[slot[i]];
+            if (in) seen[slot[i]] = true;
+        }
+        expect(n == (int) want.size(), std::string("ep_order ") + name + ": n " + std::to_string(want.size()) + S(c));
+        expect(in, std::string("ep_order ") + name + ": slot[0 .. n) written, each in [0, 8), each pick once" + S(c));
+        expect(in && std::equal(want.begin(), want.end(), slot), std::string("ep_order ") + name + ": expert order, equal experts in pick order" + S(c));
+    };
+    const int all0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    order_case("8 equal picks (expert 0)", all0, 0, {0, 1, 2, 3, 4, 5, 6, 7});
+    order_case("8 equal picks (expert 0)", all0, 1, {});
+    order_case("8 equal picks (expert 0)", all0, 2, {});
+    const int all200[8] = {200, 200, 200, 200, 200, 200, 200, 200};
+    order_case("8 equal picks (expert 200)", all200, 2, {0, 1, 2, 3, 4, 5, 6, 7});
+    order_case("8 equal picks (expert 200)", all200, 0, {});
+    const int pair1[8] = {5, 3, 5, 100, 200, 7, 1, 2};   // 5 twice; card 0 holds 1 2 3 5 5 7
+    order_case("one repeated pair", pair1, 0, {6, 7, 1, 0, 2, 5});
+    order_case("one repeated pair", pair1, 1, {3});
+    order_case("one repeated pair", pair1, 2, {4});
+    const int pair2[8] = {9, 4, 9, 4, 0, 30, 172, 172};   // 9 and 4 twice on card 0, 172 twice on card 2
+    order_case("two repeated pairs", pair2, 0, {4, 1, 3, 0, 2, 5});
+    order_case("two repeated pairs", pair2, 1, {});
+    order_case("two repeated pairs", pair2, 2, {6, 7});
+    const int pair2b[8] = {90, 90, 255, 3, 255, 3, 3, 120};   // 90 twice (card 1), 255 twice (card 2), 3 three times (card 0)
+    order_case("two repeated pairs and a triple", pair2b, 0, {3, 5, 6});
+    order_case("two repeated pairs and a triple", pair2b, 1, {0, 1, 7});
+    order_case("two repeated pairs and a triple", pair2b, 2, {2, 4});
+    // ep_pick (the windows' picks): lsel / lw [0 .. n) written, local experts in [0, ne), the weights in pick order for equal experts
+    {
+        const float ws[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        int lsel[8];
+        float lw[8];
+        std::fill(lsel, lsel + 8, SENT);
+        std::fill(lw, lw + 8, -1.f);
+        const int n = ep_pick(all0, ws, 8, 0, 86, lsel, lw);
+        bool ok = n == 8;
+        for (int i = 0; ok && i < 8; ++i) ok &= lsel[i] == 0 && lw[i] == ws[i];
+        expect(ok, "ep_pick 8 equal picks (expert 0): n 8, lsel all 0, lw 1 .. 8 (card 0)");
+        std::fill(lsel, lsel + 8, SENT);
+        std::fill(lw, lw + 8, -1.f);
+        const int n2 = ep_pick(pair2, ws, 8, 0, 86, lsel, lw);
+        const int wl[6] = {0, 4, 4, 9, 9, 30};
+        const float ww[6] = {5, 2, 4, 1, 3, 6};
+        ok = n2 == 6;
+        for (int i = 0; ok && i < 6; ++i) ok &= lsel[i] == wl[i] && lw[i] == ww[i];
+        for (int i = 6; ok && i < 8; ++i) ok &= lsel[i] == SENT;
+        expect(ok, "ep_pick two repeated pairs: n 6, lsel 0 4 4 9 9 30, lw 5 2 4 1 3 6, nothing past n (card 0)");
+        std::fill(lsel, lsel + 8, SENT);
+        const int n3 = ep_pick(pair2, ws, 8, 171, 85, lsel, lw);
+        expect(n3 == 2 && lsel[0] == 1 && lsel[1] == 1 && lw[0] == 7 && lw[1] == 8, "ep_pick two repeated pairs: n 2, lsel 1 1, lw 7 8 (card 2)");
+    }
+    // every held pick of k_pf_ep_sum's ye rows (slot t EP_K + slot[i]) in [t EP_K, t EP_K + EP_K) for any repeats
+    {
+        std::mt19937 rng(497);
+        bool ok = true;
+        for (int it = 0; it < 2000; ++it) {
+            int sel[8];
+            const int span = 1 + (int) (rng() % 4);   // 1 .. 4 distinct experts: many repeats
+            for (int& s : sel) s = (int) (rng() % 256) % span * 70;
+            for (int c = 0; c < 3; ++c) {
+                const Widths w = widths(mp3, c);
+                int slot[8];
+                std::fill(slot, slot + 8, SENT);
+                const int n = ep_order(sel, 8, w.e0, w.ne, slot);
+                int held = 0, seen = 0;
+                for (int s : sel) held += s >= w.e0 && s < w.e0 + w.ne;
+                ok &= n == held;
+                for (int i = 0; i < n; ++i) {
+                    ok &= slot[i] >= 0 && slot[i] < 8 && !(seen >> slot[i] & 1);
+                    if (slot[i] >= 0 && slot[i] < 8) seen |= 1 << slot[i];
+                    if (i && ok) ok &= sel[slot[i - 1]] < sel[slot[i]] || (sel[slot[i - 1]] == sel[slot[i]] && slot[i - 1] < slot[i]);
+                }
+            }
+        }
+        expect(ok, "ep_order random repeats: n = held picks, slot[0 .. n) a permutation of them in (expert, place) order");
+    }
+    group("expert-parallel repeated picks (every slot written)", r0, f0);
+}
 
 // ---------------------------------------------------------------- the drafter's vocabulary (S2)
 // load_drafter: card c's dout rows = the draft ids part(n, nc, c); its kernels take nd = their count (k_bk, k_w_argmax_p over
@@ -415,6 +506,7 @@ int main() {
     widths2();
     widths3();
     picks();
+    dup_picks();
     drafter();
     gdn_slots();
     gqa();

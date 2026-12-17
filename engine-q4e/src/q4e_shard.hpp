@@ -170,7 +170,8 @@ inline Widths widths(const Map& mp, int c) {
     return w;
 }
 
-// expert-parallel: a token's k picks sel (distinct experts) that this card holds, in expert-index order: rank i's pick is
+// expert-parallel: a token's k picks sel that this card holds, in (expert index, pick position) order: equal experts rank by
+// their place in sel, so every held pick gets its own rank r in [0, n) and slot[0 .. n) is written exactly once; rank i's pick is
 // slot[i] (its place among the k); returns how many. The combine adds the held picks in this order on every card, then the cards'
 // partials in card order (topo::card_sum): a fixed order whatever the routing
 Q4E_HD int ep_order(const int* sel, int k, int e0, int ne, int* slot) {
@@ -178,13 +179,15 @@ Q4E_HD int ep_order(const int* sel, int k, int e0, int ne, int* slot) {
     for (int i = 0; i < k; ++i) {
         if (sel[i] < e0 || sel[i] >= e0 + ne) continue;
         int r = 0;
-        for (int j = 0; j < k; ++j) r += sel[j] >= e0 && sel[j] < e0 + ne && sel[j] < sel[i];
+        for (int j = 0; j < k; ++j)
+            r += sel[j] >= e0 && sel[j] < e0 + ne && (sel[j] < sel[i] || (sel[j] == sel[i] && j < i));
         slot[r] = i;
         ++n;
     }
     return n;
 }
-// the held picks as the expert kernels take them: rank i's local expert lsel[i] (e - e0) and weight lw[i]; returns the count
+// the held picks as the expert kernels take them: rank i's local expert lsel[i] (e - e0) and weight lw[i], lsel / lw [0 .. n)
+// written; returns the count
 Q4E_HD int ep_pick(const int* sel, const float* wsel, int k, int e0, int ne, int* lsel, float* lw) {
     int slot[16];
     const int n = ep_order(sel, k, e0, ne, slot);
