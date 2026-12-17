@@ -127,6 +127,26 @@ static void golden3() {
     group("golden N=3 == the spike", r0, f0);
 }
 
+// N=3 attention groups: which KV group each card has query heads in (the reader's live flag; a group without query heads on a
+// card writes no attention output there)
+static void live_groups() {
+    const int r0 = runs, f0 = fails;
+    const Model m;
+    const Map mp = map_of(3);
+    const bool want[3][2] = {{true, false}, {true, true}, {false, true}};
+    for (int c = 0; c < 3; ++c) {
+        const CardMap& cm = mp.card[c];
+        const std::vector<int> g = kv_groups(cm);
+        expect(g.size() == 2 && g[0] == 0 && g[1] == 1, "N=3: card's KV groups 0, 1" + S(c));
+        for (int i = 0; i < 2 && i < (int) g.size(); ++i) {
+            const bool lv = live(attn_qslots(cm, m, g[i]));
+            expect(lv == want[c][i], "N=3: group " + std::to_string(g[i]) + (want[c][i] ? " live" : " not live") + S(c));
+        }
+    }
+    expect(slot_gate(mp, m).empty(), "N=3: slot_gate accepts the map (every card has a live group)");
+    group("attention groups: N=3 live table", r0, f0);
+}
+
 // every map: split families partition, replicated families whole, column cuts whole blocks, each card's query heads on its KV heads
 static void legality() {
     const int r0 = runs, f0 = fails;
@@ -275,6 +295,7 @@ int main() {
     parts();
     golden2();
     golden3();
+    live_groups();
     legality();
     loads();
     replicated();
