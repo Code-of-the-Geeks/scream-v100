@@ -139,12 +139,57 @@ inline std::string card_gate(int visible) {
            ") exists but the MoE path covers N<=3." + fix;
 }
 
-// the MoE gate, after the load: "" when this build computes the map's MoE, else the stop
+// the MoE gate, after the load: "" when this build computes the map's MoE (the FF split and expert-parallel), else the stop
 inline std::string moe_gate(const Map& mp) {
-    if (mp.moe == FF_SPLIT) return "";
-    const CardMap& c0 = mp.card[0];
-    return "q4e: expert-parallel MoE not implemented in this build — P2b-2 (" + std::to_string(mp.nc) + " cards: whole experts " +
-           std::to_string(c0.exp.n) + " on card 0; the FF split covers 2 cards only). Run on two cards (CUDA_VISIBLE_DEVICES).";
+    if (mp.moe == FF_SPLIT || mp.moe == EXPERT_PARALLEL) return "";
+    return "q4e: a MoE split this build does not compute (" + std::to_string(mp.nc) + " cards)";
+}
+
+// ---------------------------------------------------------------- a card's kernel widths and bases (the launches and buffers)
+// ep: the routed experts by owner (expert-parallel): every card routes over all experts on the same replicated input, then runs
+// the picks it holds (experts e0 .. e0 + ne, local index e - e0) at an expert's full FF; else (the FF split) every pick on every
+// card, its ffw FF rows. sh_add: this card's shared expert goes into its partial sum (the FF split: each card its rows; replicated:
+// card 0 alone, after its routed experts, so the cards' sum holds it once). v0, vn: the output rows (vocabulary) the card holds.
+struct Widths {
+    bool ep = false;
+    int e0 = 0, ne = 0;
+    int ffw = 0;   // an expert's FF rows on the card (gate and up rows, down columns)
+    int shw = 0;   // the shared expert's FF rows on the card
+    bool sh_add = true;
+    int v0 = 0, vn = 0;
+};
+inline Widths widths(const Map& mp, int c) {
+    const CardMap& cm = mp.card[c];
+    Widths w;
+    w.ep = mp.moe == EXPERT_PARALLEL;
+    w.e0 = cm.exp.r0, w.ne = cm.exp.n;
+    w.ffw = cm.ff.n;
+    w.shw = cm.sh_ff.n;
+    w.sh_add = mp.sh == SPLIT || c == 0;
+    w.v0 = cm.vocab.r0, w.vn = cm.vocab.n;
+    return w;
+}
+
+// expert-parallel: a token's k picks sel (distinct experts) that this card holds, in expert-index order: rank i's pick is
+// slot[i] (its place among the k); returns how many. The combine adds the held picks in this order on every card, then the cards'
+// partials in card order (topo::card_sum): a fixed order whatever the routing
+Q4E_HD int ep_order(const int* sel, int k, int e0, int ne, int* slot) {
+    int n = 0;
+    for (int i = 0; i < k; ++i) {
+        if (sel[i] < e0 || sel[i] >= e0 + ne) continue;
+        int r = 0;
+        for (int j = 0; j < k; ++j) r += sel[j] >= e0 && sel[j] < e0 + ne && sel[j] < sel[i];
+        slot[r] = i;
+        ++n;
+    }
+    return n;
+}
+// the held picks as the expert kernels take them: rank i's local expert lsel[i] (e - e0) and weight lw[i]; returns the count
+Q4E_HD int ep_pick(const int* sel, const float* wsel, int k, int e0, int ne, int* lsel, float* lw) {
+    int slot[16];
+    const int n = ep_order(sel, k, e0, ne, slot);
+    for (int i = 0; i < n; ++i) lsel[i] = sel[slot[i]] - e0, lw[i] = wsel[slot[i]];
+    return n;
 }
 
 }  // namespace shard

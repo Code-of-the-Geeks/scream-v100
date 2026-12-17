@@ -26,7 +26,7 @@ namespace q4e {
 namespace pf {
 
 constexpr int KS = 64;                  // columns a k-step: 8 uint4 of f16 a row of a tile
-constexpr int FFH = 256, NEXP_PF = 256;  // an expert's rows on a card, the experts
+constexpr int FFH = 256, NEXP_PF = 256;  // an expert's rows on a card in the FF split (two cards), the experts
 
 __device__ __forceinline__ half2 u2h(uint32_t u) {
     half2 h;
@@ -388,9 +388,10 @@ struct MoeTiles {
     const int* ntiles;
     int skip;
 };
-// the experts' gate and up (this card's 256 rows of each): a tile's local row lr is gate (lr / 4 even) or up (odd) row
-// r0 + (lr / 8) 4 + lr % 4, so a lane's 8 rows are 4 gate rows and the same 4 up rows; h[slot][r] = silu(gate) up hscale (f16)
-template <int TY>
+// the experts' gate and up (this card's FW rows of each: the FF split's 256, expert-parallel's 512): a tile's local row lr is gate
+// (lr / 4 even) or up (odd) row r0 + (lr / 8) 4 + lr % 4, so a lane's 8 rows are 4 gate rows and the same 4 up rows; h[slot][r] =
+// silu(gate) up hscale (f16). e0: the card's first expert (G and U hold experts e0 ..)
+template <int TY, int FW = FFH>
 struct MoeGU {
     const uint8_t *G, *U;
     size_t rb, eb;
@@ -399,6 +400,7 @@ struct MoeGU {
     int K;
     __half* h;
     float hscale;
+    int e0 = 0;
     struct Tile {
         int r0, t0, nt, e;
     };
@@ -415,7 +417,7 @@ struct MoeGU {
     __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
         const uint8_t* m = ((lr >> 2) & 1) ? U : G;
-        kq_load<TY>(m + (size_t) c.e * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb, k0, h_, r);
+        kq_load<TY>(m + (size_t) (c.e - e0) * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb, k0, h_, r);
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
     __device__ const uint4* xrow(const Tile& c, int tl) const {
@@ -428,14 +430,15 @@ struct MoeGU {
         for (int i = 0; i < TL; ++i) {
             if (tl0 + i >= c.nt) break;
             const int slot = mt.list[c.t0 + tl0 + i];
-            __half* hr = h + (size_t) slot * FFH + c.r0 + lr0 / 2;
+            __half* hr = h + (size_t) slot * FW + c.r0 + lr0 / 2;
 #pragma unroll
             for (int r = 0; r < 4; ++r) hr[r] = __float2half_rn(silu(s[i][r]) * s[i][4 + r] * hscale);
         }
     }
 };
-// the experts' down (2048 rows of this card's 256 columns, one superblock a row): y[slot][r] = wsel[slot] W[r] . h[slot] / hscale
-template <int TY>
+// the experts' down (2048 rows of this card's FW columns, FW / 256 superblocks a row): y[slot][r] = wsel[slot] W[r] . h[slot] /
+// hscale; e0 as MoeGU's
+template <int TY, int FW = FFH>
 struct MoeDown {
     const uint8_t* W;
     size_t rb, eb;
@@ -445,6 +448,7 @@ struct MoeDown {
     float* y;
     float inv;
     int K;
+    int e0 = 0;
     struct Tile {
         int r0, t0, nt, e;
     };
@@ -460,10 +464,10 @@ struct MoeDown {
     }
     __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
-        kq_load<TY>(W + (size_t) c.e * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r);
+        kq_load<TY>(W + (size_t) (c.e - e0) * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r);
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
-    __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (h + (size_t) mt.list[c.t0 + tl] * FFH) : nullptr; }
+    __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (h + (size_t) mt.list[c.t0 + tl] * FW) : nullptr; }
     template <int TL, int RL>
     __device__ void epi(const Tile& c, int tl0, int lr0, const float (&s)[TL][RL]) const {
 #pragma unroll
@@ -962,10 +966,10 @@ __global__ void k_pf_moe_sum(const float* __restrict__ ye, const float* __restri
     for (int k = 0; k < 8; ++k) s += ye[((size_t) t * 8 + k) * N + r];
     part[(size_t) t * N + r] = s + ysh[(size_t) t * N + r];
 }
-// the shared expert's h = silu(gate) up, f16 (blocks T of 256; a [t][512]: gate | up)
-__global__ void k_pf_swiglu(const float* __restrict__ a, __half* __restrict__ h) {
+// the shared expert's h = silu(gate) up, f16 (blocks T of n: the card's shared FF rows; a [t][2 n]: gate | up)
+__global__ void k_pf_swiglu(const float* __restrict__ a, __half* __restrict__ h, int n) {
     const int t = blockIdx.x, i = threadIdx.x;
-    h[(size_t) t * FFH + i] = __float2half_rn(silu(a[(size_t) t * 2 * FFH + i]) * a[(size_t) t * 2 * FFH + FFH + i]);
+    h[(size_t) t * n + i] = __float2half_rn(silu(a[(size_t) t * 2 * n + i]) * a[(size_t) t * 2 * n + n + i]);
 }
 
 // ---------------------------------------------------------------- PLE over a chunk (x[t] = the normed gated values)

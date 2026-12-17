@@ -14,6 +14,7 @@
 #pragma once
 #include <functional>
 
+#include "q4e_ep.cuh"
 #include "q4e_pf.cuh"
 
 namespace q4e {
@@ -119,10 +120,17 @@ struct Bufs {
     float *pk, *pkn, *pqn, *pv, *pg, *pgn;
     float *memb = nullptr, *mres = nullptr, *msqp = nullptr;   // the MTP layer's pairs: the next tokens' embeddings, its residual
     __half* mx = nullptr;
-    void alloc(int tm, cudaStream_t s, bool mtp, int np = 1) {
+    shard::Widths w = two_card();   // its card's MoE widths (the experts' and the shared expert's FF rows, expert-parallel)
+    static shard::Widths two_card() {
+        shard::Widths v;
+        v.e0 = 0, v.ne = NEXP, v.ffw = FFH, v.shw = FFH;
+        return v;
+    }
+    void alloc(int tm, cudaStream_t s, bool mtp, int np = 1, const shard::Widths* cw = nullptr) {
         TM = tm;
         st = s;
         npeer = np;
+        if (cw) w = *cw;
         scs = MAXPOS / 4;
         di = dmal<int>(8);
         dT = di, dpos = di + 1, dTq = di + 2, dposq = di + 3, dposm = di + 4;
@@ -134,11 +142,12 @@ struct Bufs {
         cnt = dmal<int>(NEXP); off = dmal<int>(NEXP); ntiles = dmal<int>(1);
     }
     // the bytes of a half chunk of tm tokens on its card (all but a few small ones: make_reader's choice of the chunk)
-    static size_t bytes(int tm, bool mtp, int np = 1) {
+    static size_t bytes(int tm, bool mtp, int np = 1, const shard::Widths* cw = nullptr) {
         Bufs b;
         Carve n;
         b.scs = MAXPOS / 4;
         b.npeer = np;
+        if (cw) b.w = *cw;
         b.lay(n, tm, mtp);
         return n.used;
     }
@@ -172,9 +181,9 @@ struct Bufs {
             pl = c.get<int>(T * QSA_PL); pln = c.get<int>(T);
         };
         auto phase_m = [&](Carve& c) {
-            rlog = c.get<float>(T * (NEXP + 1)); wsel = c.get<float>(T * 8); ye = c.get<float>(T * 8 * N); shgu = c.get<float>(T * 2 * FFH);
+            rlog = c.get<float>(T * (NEXP + 1)); wsel = c.get<float>(T * 8); ye = c.get<float>(T * 8 * N); shgu = c.get<float>(T * 2 * w.shw);
             ysh = c.get<float>(T * N); sel = c.get<int>(T * 8); list = c.get<int>(T * 8); tiles = c.get<int4>(T * 8 / 16 + NEXP);
-            h = c.get<__half>(T * 8 * FFH); shh = c.get<__half>(T * FFH);
+            h = c.get<__half>(T * 8 * w.ffw); shh = c.get<__half>(T * w.shw);
         };
         {
             Carve sg, sa, sm;   // the sizes first (no base), then the carving
@@ -420,7 +429,14 @@ struct Chunk {
         k_pf_sgemm<<<dim3(cdiv(NEXP + 1, 64), cdiv(T, 64)), 256, 0, b.st>>>((const float*) L.router.d, NEXP + 1, N, b.mixed, N, T, b.rlog, NEXP + 1);
         k_route3<<<T, 32, 0, b.st>>>(b.rlog, NEXP + 1, b.sel, b.wsel);
     }
+    // (expert-parallel: the experts this card holds only, b.w)
     static void group(Bufs& b, int T) {
+        if (b.w.ep) {
+            k_pf_ep_count<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.cnt, b.w.e0, b.w.ne);
+            k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles, b.ntiles, g_mbt);
+            k_pf_ep_list<<<b.w.ne, 256, 0, b.st>>>(b.sel, 8 * T, b.off, b.list, b.w.e0);
+            return;
+        }
         k_pf_moe_count<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.cnt);
         k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles, b.ntiles, g_mbt);
         k_pf_moe_list<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.off, b.list);
@@ -436,6 +452,16 @@ struct Chunk {
     static void gu(Bufs& b, const Layer& L, int T) {
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
         const int maxt = 8 * T / g_mbt + NEXP;
+        if (b.w.ep) {   // expert-parallel: the held experts' full FF (EP_FF rows), local experts from e0
+            kq_dispatch(L.gu_type, [&](auto ty) {
+                constexpr int TY = decltype(ty)::value;
+                const MoeGU<TY, EP_FF> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale, b.w.e0};
+                if (g_mbt == 16) run_gemm<MoeGU<TY, EP_FF>, 128, 32, 8, 4>(p, dim3(maxt, EP_FF / 128), b.st);
+                else if (g_mbt == 64) run_gemm<MoeGU<TY, EP_FF>, 128, 8, 8, 4>(p, dim3(maxt, 2 * EP_FF / 64), b.st);
+                else run_gemm<MoeGU<TY, EP_FF>, 128, 16, 8, 4>(p, dim3(maxt, EP_FF / 64), b.st);
+            });
+            return;
+        }
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
@@ -447,6 +473,16 @@ struct Chunk {
     static void down(Bufs& b, const Layer& L, int T) {
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
         const int maxt = 8 * T / g_mbt + NEXP;
+        if (b.w.ep) {
+            kq_dispatch(L.d_type, [&](auto ty) {
+                constexpr int TY = decltype(ty)::value;
+                const MoeDown<TY, EP_FF> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, EP_FF, b.w.e0};
+                if (g_mbt == 16) run_gemm<MoeDown<TY, EP_FF>, 128, 32, 8, 4>(p, dim3(maxt, N / 256), b.st);
+                else if (g_mbt == 64) run_gemm<MoeDown<TY, EP_FF>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
+                else run_gemm<MoeDown<TY, EP_FF>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+            });
+            return;
+        }
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
@@ -459,17 +495,26 @@ struct Chunk {
         gu(b, L, T);
         down(b, L, T);
     }
+    // the shared expert's rows ysh (b.w.shw FF rows); none on a card that does not add it (b.w.sh_add)
     static void shared(Bufs& b, const Layer& L, int T) {
-        dense8(L.sh_gu, 2 * FFH, N, 1, b.mixed_h, N, T, b.shgu, 2 * FFH, 0, 1.f, 0, nullptr, 0, b.st);
-        k_pf_swiglu<<<T, FFH, 0, b.st>>>(b.shgu, b.shh);
-        dense8(L.sh_down, N, FFH, 1, b.shh, FFH, T, b.ysh, N, 0, 1.f, 0, b.rlog + NEXP, NEXP + 1, b.st);
+        if (!b.w.sh_add) return;
+        const int sw = b.w.shw;
+        dense8(L.sh_gu, 2 * sw, N, 1, b.mixed_h, N, T, b.shgu, 2 * sw, 0, 1.f, 0, nullptr, 0, b.st);
+        k_pf_swiglu<<<T, sw, 0, b.st>>>(b.shgu, b.shh, sw);
+        dense8(L.sh_down, N, sw, 1, b.shh, sw, T, b.ysh, N, 0, 1.f, 0, b.rlog + NEXP, NEXP + 1, b.st);
+    }
+    // part = the experts' rows + the shared expert's: the FF split in choice order (k_pf_moe_sum); expert-parallel the held picks
+    // in expert-index order, then the shared expert's on card 0 (k_pf_ep_sum)
+    static void sum(Bufs& b, int T) {
+        if (b.w.ep) k_pf_ep_sum<<<dim3(N / 256, T), 256, 0, b.st>>>(b.ye, b.w.sh_add ? b.ysh : nullptr, b.sel, b.w.e0, b.w.ne, b.part);
+        else k_pf_moe_sum<<<dim3(N / 256, T), 256, 0, b.st>>>(b.ye, b.ysh, b.part);
     }
     static void moe(Bufs& b, const Layer& L, int T) {
         route(b, L, T);
         group(b, T);
         experts(b, L, T);
         shared(b, L, T);
-        k_pf_moe_sum<<<dim3(N / 256, T), 256, 0, b.st>>>(b.ye, b.ysh, b.part);
+        sum(b, T);
     }
     // the MTP layer's cache at positions pos0 + 1 .. pos0 + T from the pairs (memb[t]: the token at pos0 + 1 + t, res[t]: the
     // main model's last residual at pos0 + t): its input projection, its attention mixer, wqkv's k and v rows (this card's KV
@@ -536,7 +581,7 @@ struct Reader {
         for (int c = 0; c < nc; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             for (int h = 0; h < 2; ++h) {
-                b[c][h].alloc(cap, en.k[c].st, mtp, nc - 1);
+                b[c][h].alloc(cap, en.k[c].st, mtp, nc - 1, &en.k[c].w);
                 CK(cudaEventCreateWithFlags(&P[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&X[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&M[c][h], cudaEventDisableTiming));
@@ -1024,7 +1069,7 @@ struct Reader {
                         Chunk::experts(bb, L, hlen[h]);
                         if (c == 0) mark("experts");
                         Chunk::shared(bb, L, hlen[h]);
-                        k_pf_moe_sum<<<dim3(N / 256, hlen[h]), 256, 0, bb.st>>>(bb.ye, bb.ysh, bb.part);
+                        Chunk::sum(bb, hlen[h]);
                         if (c == 0) mark("shared + sum");
                     }
                     send_own(h, hlen[h]);
@@ -1049,7 +1094,7 @@ struct Reader {
                     Chunk::experts(bb, L, hlen[h]);
                     if (c == 0) mark("experts");
                     Chunk::shared(bb, L, hlen[h]);
-                    k_pf_moe_sum<<<dim3(N / 256, hlen[h]), 256, 0, bb.st>>>(bb.ye, bb.ysh, bb.part);
+                    Chunk::sum(bb, hlen[h]);
                     if (c == 0) mark("shared + sum");
                 }
                 send(h, hlen[h]);
@@ -1155,7 +1200,7 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     if (!cv && !slots) {
         const size_t keep = (size_t) (std::getenv("Q4E_PF_KEEP_MIB") ? std::atoi(std::getenv("Q4E_PF_KEEP_MIB")) : 400) << 20;
         for (int c : {4096, 3072})
-            if (2 * Bufs::bytes((c + 1) / 2 + 4, mtp, en.nc - 1) + keep < fr) { tm = c; break; }
+            if (2 * Bufs::bytes((c + 1) / 2 + 4, mtp, en.nc - 1, &en.k[0].w) + keep < fr) { tm = c; break; }
     }
     const char* mv = std::getenv("Q4E_PF_MIN");
     en.pf_min = mv ? std::max(1, std::atoi(mv)) : 32;

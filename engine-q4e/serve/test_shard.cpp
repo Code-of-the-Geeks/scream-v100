@@ -266,10 +266,7 @@ static void gates() {
     }
     expect(card_gate(1).find("1 visible CUDA device,") != std::string::npos, "card gate: singular device");
     expect(moe_gate(map_of(2)).empty(), "MoE gate: N=2 (FF split) runs");
-    const std::string s = moe_gate(map_of(3));
-    expect(s.find("expert-parallel MoE not implemented in this build") != std::string::npos && s.find("P2b-2") != std::string::npos,
-           "MoE gate: N=3 stops loudly (P2b-2)");
-    expect(s.find("86") != std::string::npos, "MoE gate: names card 0's experts");
+    expect(moe_gate(map_of(3)).empty(), "MoE gate: N=3 (expert-parallel) runs");
     group("card-count gate and MoE gate", r0, f0);
 }
 

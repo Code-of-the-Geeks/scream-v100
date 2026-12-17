@@ -5,10 +5,11 @@
 //   - attention: query heads 8c..8c+7 and KV head c;
 //   - MoE: rows 256c..256c+255 of every expert's gate and up, the same columns of its down; the shared expert likewise;
 //   - the output head: vocabulary rows by halves.
-// Three cards load their parts of the map (whole experts a card) and stop at the MoE gate: this build computes the FF split only.
-// The token mixer's output projection and the MoE's down give each card a partial sum; the two are added on the host
-// (card 0's + card 1's, the same bits on both) and sent back. The hyper-connection mixers, the router and PLE run on
-// both cards on the full residual, so the two cards' residuals stay the same bits.
+// Three cards hold whole experts (86 / 85 / 85, the full FF each; q4e_ep.cuh): every card routes over all experts, runs the
+// picks it holds and adds them in expert-index order; the shared expert is on every card and card 0 adds it.
+// The token mixer's output projection and the MoE's down give each card a partial sum; the cards' partials are added in card
+// order (the same bits on every card) and sent back. The hyper-connection mixers, the router and PLE run on every card on the
+// full residual, so the cards' residuals stay the same bits.
 //
 //   q4e --model FIRST_SHARD.gguf --prompts TOKENS.json --dump PREFIX [--greedy N]
 // TOKENS.json: [[ids of prompt 0], [ids of prompt 1], ...]; writes PREFIX.<n> (the first answer token's logits, f32, the whole
@@ -39,6 +40,7 @@
 #include "q4e_fast.cuh"
 #include "q4e_kern.cuh"
 #include "q4e_win.cuh"
+#include "q4e_ep.cuh"
 #include "q4e_serve.hpp"
 #include "q4e_shard.hpp"
 
@@ -307,6 +309,7 @@ struct Layer {
 struct Card {
     int dev = 0, c = 0;
     shard::CardMap sm;              // this card's part of the model (Engine::smap)
+    shard::Widths w;                // its kernels' widths and bases (shard::widths of the map)
     cudaStream_t st{};
     cudaStream_t st2{};             // the window graphs' second branch (the shared expert's gate|up beside the routed experts)
     cudaEvent_t evf{}, evj{};
@@ -325,6 +328,9 @@ struct Card {
     float *qf, *kv, *att, *att_sc;
     float *rlog, *wsel, *moe_h, *sh_a, *sh_b, *sh_h, *sh_y, *sh_g;
     int* sel;
+    int *ep_sel = nullptr, *ep_n = nullptr;   // expert-parallel (w.ep): each token's held picks (k_ep_pick), [t][8] and [t]
+    float* ep_w = nullptr;
+    int* ep_one = nullptr;                    // 1 (the single token's count for the k_ep_* kernels)
     float *ple_k, *ple_kn, *ple_qn, *ple_v, *ple_g, *ple_gn;
     float* logits;
     // the token's inputs and the exchange
@@ -797,8 +803,8 @@ void load_card(Card& k, const GgufMin& g) {
     k.part = dalloc(N); k.full = dalloc(N); k.emb = dalloc(N); k.ple_emb = dalloc(N);
     k.qkvz_y = dalloc(6 * 1024 + 2 * 2048); k.ba_y = dalloc(32); k.conv_y = dalloc(4096); k.gdn_o = dalloc(2048);
     k.qf = dalloc(4096 + 2 * HD); k.kv = dalloc(2 * HD); k.rs = dalloc(HC); k.sqp = dalloc(32); k.att = dalloc(8 * HD); k.att_sc = dalloc((size_t) 8 * DENSE_MAX);
-    k.rlog = dalloc(NEXP + 1); k.wsel = dalloc(TOPK); k.moe_h = dalloc(TOPK * FFH);
-    k.sh_a = dalloc(FFH); k.sh_b = dalloc(FFH); k.sh_h = dalloc(FFH); k.sh_y = dalloc(N); k.sh_g = dalloc(1);
+    k.rlog = dalloc(NEXP + 1); k.wsel = dalloc(TOPK); k.moe_h = dalloc((size_t) TOPK * k.w.ffw);
+    k.sh_a = dalloc(k.w.shw); k.sh_b = dalloc(k.w.shw); k.sh_h = dalloc(k.w.shw); k.sh_y = dalloc(N); k.sh_g = dalloc(1);
     CK(cudaMalloc(&k.sel, TOPK * sizeof(int)));
     k.ple_k = dalloc(D); k.ple_kn = dalloc(D); k.ple_qn = dalloc(D); k.ple_v = dalloc(N); k.ple_g = dalloc(D); k.ple_gn = dalloc(D);
     k.logits = dalloc(VOCAB / 2);
@@ -827,9 +833,19 @@ void load_card(Card& k, const GgufMin& g) {
     CK(cudaMemset(k.d_hcnt, 0, 4));
     k.w_qkvz = dalloc(TMAX * 6176); k.w_cy = dalloc(TMAX * 4096); k.w_go = dalloc(TMAX * 2048); k.w_qkv = dalloc(TMAX * 4608);
     k.w_att = dalloc(TMAX * 2048); k.w_sc = dalloc((size_t) TMAX * 8 * DENSE_MAX);
-    k.w_rlog = dalloc(TMAX * (NEXP + 1)); k.w_wsel = dalloc(TMAX * TOPK); k.w_h = dalloc(TMAX * TOPK * FFH); k.w_shgu = dalloc(TMAX * 2 * FFH);
-    k.w_shh = dalloc(TMAX * FFH);
+    k.w_rlog = dalloc(TMAX * (NEXP + 1)); k.w_wsel = dalloc(TMAX * TOPK); k.w_h = dalloc((size_t) TMAX * TOPK * k.w.ffw);
+    k.w_shgu = dalloc((size_t) TMAX * 2 * k.w.shw);
+    k.w_shh = dalloc((size_t) TMAX * k.w.shw);
     CK(cudaMalloc(&k.w_sel, TMAX * TOPK * sizeof(int)));
+    if (k.w.ep) {
+        if (k.w.ffw > EP_FF || k.w.ffw % 256) throw std::runtime_error("q4e: expert-parallel experts of " + std::to_string(k.w.ffw) + " FF rows");
+        CK(cudaMalloc(&k.ep_sel, TMAX * EP_K * sizeof(int)));
+        CK(cudaMalloc(&k.ep_n, TMAX * sizeof(int)));
+        k.ep_w = dalloc(TMAX * EP_K);
+        const int one = 1;
+        CK(cudaMalloc(&k.ep_one, 4));
+        CK(cudaMemcpy(k.ep_one, &one, 4, cudaMemcpyHostToDevice));
+    }
     if (std::getenv("Q4E_SELDUMP")) CK(cudaMalloc(&k.w_seldump, (size_t) NL * TMAX * TOPK * sizeof(int)));
     k.w_pk = dalloc(TMAX * D); k.w_pkn = dalloc(TMAX * D); k.w_pqn = dalloc(TMAX * D); k.w_pv = dalloc(TMAX * N); k.w_pg = dalloc(TMAX * D);
     k.w_pgn = dalloc(TMAX * D);
@@ -1019,6 +1035,7 @@ struct Engine {
             k[c].c = c;
             k[c].dev = c;
             k[c].sm = smap.card[c];
+            k[c].w = shard::widths(smap, c);
             load_card(k[c], g);
             CK(cudaMalloc(&k[c].d_pos, 4));
             if (VISION) CK(cudaMalloc(&k[c].rtab, (size_t) MAXPOS * 3 * 4));   // before the K/V takes what is left
@@ -1030,7 +1047,7 @@ struct Engine {
             CK(cudaHostAlloc(&k[c].h_am, 8, cudaHostAllocDefault));
             CK(cudaHostAlloc(&k[c].h_pos, 4, cudaHostAllocDefault));
         }
-        // the MoE this build computes (the FF split): a map it does not compute stops here, before any token
+        // a map whose MoE this build does not compute stops here, before any token (it computes the FF split and expert-parallel)
         if (const std::string me = shard::moe_gate(smap); !me.empty()) throw std::runtime_error(me);
         setup_exchange();
         alloc_kv();
@@ -1433,6 +1450,27 @@ struct Engine {
         if (kv_tier && !kv_ident()) kv_reident(0);
     }
 
+    // expert-parallel experts of T tokens (*pT; the grid's T rows at most): the held picks (kc.ep_*, k_ep_pick) at the full FF,
+    // y [t][N] = their rows added in expert-index order (k_ep_down writes every row: no zeroing first)
+    static void ep_experts(const Card& kc, const Layer& L, const float* x, float* h, float* y, int T, const int* pT) {
+        const int ff = kc.w.ffw;
+        dispatch(L.gu_type, [&](auto ty) {
+            constexpr int TY = decltype(ty)::value;
+            if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
+                k_ep_gu<TY><<<dim3(T, blocks_for(EP_K * ff, 2)), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.ep_sel, kc.ep_n, x, N, h,
+                                                                                   ff, 2, pT);
+            else
+                throw std::runtime_error("q4e: expert-parallel experts must be K-quants");
+        });
+        dispatch(L.d_type, [&](auto ty) {
+            constexpr int TY = decltype(ty)::value;
+            if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
+                k_ep_down<TY><<<dim3(T, blocks_for(N, 2)), 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.ep_sel, kc.ep_w, kc.ep_n, h, ff, y, N, 2,
+                                                                             pT);
+            else
+                throw std::runtime_error("q4e: expert-parallel experts must be K-quants");
+        });
+    }
     // this card's partial sum -> every card's in card order in full
     static void exchange(const Card& kc) {
         k_put<<<1, 256, 0, kc.st>>>(kc.part, kc.xo, kc.cnt);
@@ -1517,34 +1555,53 @@ struct Engine {
             mv(kc, L.router, kc.mixed, kc.rlog);
             k_route3<<<1, 32, 0, kc.st>>>(kc.rlog, NEXP + 1, kc.sel, kc.wsel);
             mark(kc, "route");
-            dispatch(L.gu_type, [&](auto ty) {
-                constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
-                    k_moe_gu2<TY><<<blocks_for(TOPK * FFH, 2), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.sel, kc.mixed, kc.moe_h, FFH,
-                                                                                TOPK, 2);
-                else
-                    k_moe_gu<TY><<<(TOPK * FFH + 7) / 8, 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.sel, kc.mixed, kc.moe_h, FFH,
-                                                                          TOPK);
-            });
-            mark(kc, "moe_gu");
-            CK(cudaMemsetAsync(kc.part, 0, N * 4, kc.st));
-            dispatch(L.d_type, [&](auto ty) {
-                constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
-                    k_moe_down2<TY><<<blocks_for(N, 2), 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.sel, kc.wsel, kc.moe_h, kc.part, 2);
-                else
-                    k_moe_down<TY><<<N / 8, 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.sel, kc.wsel, kc.moe_h, kc.part, FFH, TOPK);
-            });
-            mark(kc, "moe_down");
-            if (L.sh_gate.q8 && L.sh_up.q8 && L.sh_down.q8) {
-                k_sh_gu<<<FFH / 8, 256, 0, kc.st>>>(L.sh_gate.q8, L.sh_gate.q8d, L.sh_up.q8, L.sh_up.q8d, kc.mixed, kc.sh_h, FFH);
-                k_mv_q8_gated<<<N / 8, 256, FFH * 4, kc.st>>>(L.sh_down.q8, L.sh_down.q8d, FFH, kc.sh_h, kc.part, N, kc.rlog + NEXP);
+            if (kc.w.ep) {   // expert-parallel: this card's picks at the full FF, the shared expert on card 0 alone (Widths::sh_add)
+                const shard::Widths& W = kc.w;
+                k_ep_pick<<<1, 32, 0, kc.st>>>(kc.sel, kc.wsel, W.e0, W.ne, kc.ep_sel, kc.ep_w, kc.ep_n, kc.ep_one);
+                ep_experts(kc, L, kc.mixed, kc.moe_h, kc.part, 1, kc.ep_one);
+                mark(kc, "moe_ep");
+                if (W.sh_add) {
+                    if (L.sh_gate.q8 && L.sh_up.q8 && L.sh_down.q8) {
+                        k_sh_gu<<<W.shw / 8, 256, 0, kc.st>>>(L.sh_gate.q8, L.sh_gate.q8d, L.sh_up.q8, L.sh_up.q8d, kc.mixed, kc.sh_h, W.shw);
+                        k_mv_q8_gated<<<N / 8, 256, W.shw * 4, kc.st>>>(L.sh_down.q8, L.sh_down.q8d, W.shw, kc.sh_h, kc.part, N, kc.rlog + NEXP);
+                    } else {
+                        mv(kc, L.sh_gate, kc.mixed, kc.sh_a);
+                        mv(kc, L.sh_up, kc.mixed, kc.sh_b);
+                        k_swiglu<<<1, W.shw, 0, kc.st>>>(kc.sh_a, kc.sh_b, kc.sh_h, W.shw);
+                        mv(kc, L.sh_down, kc.sh_h, kc.sh_y);
+                        k_add_gated<<<N / 256, 256, 0, kc.st>>>(kc.part, kc.sh_y, kc.rlog + NEXP, N);
+                    }
+                }
             } else {
-                mv(kc, L.sh_gate, kc.mixed, kc.sh_a);
-                mv(kc, L.sh_up, kc.mixed, kc.sh_b);
-                k_swiglu<<<1, FFH, 0, kc.st>>>(kc.sh_a, kc.sh_b, kc.sh_h, FFH);
-                mv(kc, L.sh_down, kc.sh_h, kc.sh_y);
-                k_add_gated<<<N / 256, 256, 0, kc.st>>>(kc.part, kc.sh_y, kc.rlog + NEXP, N);
+                dispatch(L.gu_type, [&](auto ty) {
+                    constexpr int TY = decltype(ty)::value;
+                    if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
+                        k_moe_gu2<TY><<<blocks_for(TOPK * FFH, 2), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.sel, kc.mixed, kc.moe_h, FFH,
+                                                                                    TOPK, 2);
+                    else
+                        k_moe_gu<TY><<<(TOPK * FFH + 7) / 8, 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.sel, kc.mixed, kc.moe_h, FFH,
+                                                                              TOPK);
+                });
+                mark(kc, "moe_gu");
+                CK(cudaMemsetAsync(kc.part, 0, N * 4, kc.st));
+                dispatch(L.d_type, [&](auto ty) {
+                    constexpr int TY = decltype(ty)::value;
+                    if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K)
+                        k_moe_down2<TY><<<blocks_for(N, 2), 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.sel, kc.wsel, kc.moe_h, kc.part, 2);
+                    else
+                        k_moe_down<TY><<<N / 8, 256, 0, kc.st>>>(L.down_e, L.d_rb, L.d_eb, kc.sel, kc.wsel, kc.moe_h, kc.part, FFH, TOPK);
+                });
+                mark(kc, "moe_down");
+                if (L.sh_gate.q8 && L.sh_up.q8 && L.sh_down.q8) {
+                    k_sh_gu<<<FFH / 8, 256, 0, kc.st>>>(L.sh_gate.q8, L.sh_gate.q8d, L.sh_up.q8, L.sh_up.q8d, kc.mixed, kc.sh_h, FFH);
+                    k_mv_q8_gated<<<N / 8, 256, FFH * 4, kc.st>>>(L.sh_down.q8, L.sh_down.q8d, FFH, kc.sh_h, kc.part, N, kc.rlog + NEXP);
+                } else {
+                    mv(kc, L.sh_gate, kc.mixed, kc.sh_a);
+                    mv(kc, L.sh_up, kc.mixed, kc.sh_b);
+                    k_swiglu<<<1, FFH, 0, kc.st>>>(kc.sh_a, kc.sh_b, kc.sh_h, FFH);
+                    mv(kc, L.sh_down, kc.sh_h, kc.sh_y);
+                    k_add_gated<<<N / 256, 256, 0, kc.st>>>(kc.part, kc.sh_y, kc.rlog + NEXP, N);
+                }
             }
             mark(kc, "shared");
             exchange(kc);
@@ -2358,8 +2415,9 @@ struct Engine {
             const bool krouter = s_T && s_T <= TG;
             // the windows of up to TG: the router and the shared expert's gate|up + swiglu in one kernel, no second stream (5 Dec;
             // the same bits; Q4E_OFF=rsh: k_router and the second stream)
-            const bool rsh = krouter && s_T <= 3 && rw != 4 && !skip("route") && !skip("shared") && !off("rsh");   // 1..3: two blocks an SM
-            const bool side = side_on && s_T > 0 && !skip("shared") && !rsh;
+            // expert-parallel (kc.w.ep): k_router (no rsh), the shared expert only where it is added (kc.w.sh_add: card 0)
+            const bool rsh = krouter && s_T <= 3 && rw != 4 && !skip("route") && !skip("shared") && !off("rsh") && !kc.w.ep;   // 1..3: two blocks an SM
+            const bool side = side_on && s_T > 0 && !skip("shared") && !rsh && kc.w.sh_add;
             if (rsh)
                 with_T([&](auto tt) {
                     constexpr int T = decltype(tt)::value;
@@ -2389,9 +2447,9 @@ struct Engine {
                 CK(cudaEventRecord(kc.evf, kc.st));
                 CK(cudaStreamWaitEvent(kc.st2, kc.evf, 0));
                 s_side = true;
-                bq8(kc, L.sh_gu, kc.w_mixed, N, kc.w_shgu, 2 * FFH);
+                bq8(kc, L.sh_gu, kc.w_mixed, N, kc.w_shgu, 2 * kc.w.shw);
                 s_side = false;
-                k_w_swiglu<<<dim3(1, tg()), FFH, 0, kc.st2>>>(kc.w_shgu, kc.w_shh, FFH, 2 * FFH, kc.d_T);
+                k_w_swiglu<<<dim3(1, tg()), kc.w.shw, 0, kc.st2>>>(kc.w_shgu, kc.w_shh, kc.w.shw, 2 * kc.w.shw, kc.d_T);
                 CK(cudaEventRecord(kc.evj, kc.st2));
             }
             if (krouter && !rsh && !skip("route"))   // k_router: the same bits as k_bf32 + k_route3
@@ -2426,7 +2484,10 @@ struct Engine {
             mark(kc, "w_route");
             if (kc.w_seldump && !Lover)
                 CK(cudaMemcpyAsync(kc.w_seldump + (size_t) il * TMAX * TOPK, kc.w_sel, TMAX * TOPK * sizeof(int), cudaMemcpyDeviceToDevice, kc.st));
-            if (!skip("moe")) dispatch(L.gu_type, [&](auto ty) {
+            if (!skip("moe") && kc.w.ep) {   // expert-parallel: this card's picks at the full FF into w_part (every row of each token)
+                k_ep_pick<<<tg(), 32, 0, kc.st>>>(kc.w_sel, kc.w_wsel, kc.w.e0, kc.w.ne, kc.ep_sel, kc.ep_w, kc.ep_n, kc.d_T);
+                ep_experts(kc, L, kc.w_mixed, kc.w_h, kc.w_part, tg(), kc.d_T);
+            } else if (!skip("moe")) dispatch(L.gu_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
                 if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K) {
                     // the row groups of a token cut to the blocks that fit on the card at once (each block loops over its groups: no
@@ -2470,8 +2531,8 @@ struct Engine {
             });
             mark(kc, "w_moe_gu");
             // the small graphs: no k_w_zero, the shared expert's down inside k_w_moe_down3 (after the second stream's gate|up)
-            const bool fused = s_T && !skip("moe") && !skip("shared") && !off("shdown");
-            if (!fused) k_w_zero<<<dim3(N / 256, tg()), 256, 0, kc.st>>>(kc.w_part, N, kc.d_T);
+            const bool fused = s_T && !skip("moe") && !skip("shared") && !off("shdown") && !kc.w.ep;
+            if (!fused && (!kc.w.ep || skip("moe"))) k_w_zero<<<dim3(N / 256, tg()), 256, 0, kc.st>>>(kc.w_part, N, kc.d_T);
             if (fused) {
                 if (side) {
                     CK(cudaStreamWaitEvent(kc.st, kc.evj, 0));
@@ -2480,7 +2541,7 @@ struct Engine {
                     k_w_swiglu<<<dim3(1, tg()), FFH, 0, kc.st>>>(kc.w_shgu, kc.w_shh, FFH, 2 * FFH, kc.d_T);
                 }
             }
-            if (!skip("moe")) dispatch(L.d_type, [&](auto ty) {
+            if (!skip("moe") && !kc.w.ep) dispatch(L.d_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
                 if constexpr (TY == T_Q4_K || TY == T_Q5_K || TY == T_Q6_K) {
                     // Q4E_ON=dwave (7 Dec, P1b): windows of Q4E_MOEWAVE_T (7) and more cap the row groups to the blocks that fit at once,
@@ -2505,14 +2566,14 @@ struct Engine {
                     throw std::runtime_error("q4e: window experts must be K-quants");
             });
             mark(kc, "w_moe_down");
-            if (!skip("shared") && !fused) {
+            if (!skip("shared") && !fused && kc.w.sh_add) {   // (expert-parallel: card 0, after its routed experts)
                 if (side) {
                     CK(cudaStreamWaitEvent(kc.st, kc.evj, 0));
                 } else if (!rsh) {
-                    bq8(kc, L.sh_gu, kc.w_mixed, N, kc.w_shgu, 2 * FFH);
-                    k_w_swiglu<<<dim3(1, tg()), FFH, 0, kc.st>>>(kc.w_shgu, kc.w_shh, FFH, 2 * FFH, kc.d_T);
+                    bq8(kc, L.sh_gu, kc.w_mixed, N, kc.w_shgu, 2 * kc.w.shw);
+                    k_w_swiglu<<<dim3(1, tg()), kc.w.shw, 0, kc.st>>>(kc.w_shgu, kc.w_shh, kc.w.shw, 2 * kc.w.shw, kc.d_T);
                 }
-                bq8(kc, L.sh_down, kc.w_shh, FFH, kc.w_part, N, 1.f, 1, kc.w_rlog + NEXP, NEXP + 1);
+                bq8(kc, L.sh_down, kc.w_shh, kc.w.shw, kc.w_part, N, 1.f, 1, kc.w_rlog + NEXP, NEXP + 1);
             }
             mark(kc, "w_shared");
             // the next part starts with its mixer, but for PLE's layer (PLE reads res first) and the MTP layer (m_out copies res first)
