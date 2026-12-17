@@ -98,6 +98,7 @@ public:
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
     void mtp_attach(const Mtp& mtp);
+    bool has_mtp() const { return mtp_ != nullptr; }   // gfx906 Task E: the draft layer is optional (GGUF without blk.40)
     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's

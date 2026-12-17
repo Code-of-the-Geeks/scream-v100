@@ -4,6 +4,9 @@
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
+#if !FNX_HIP && FNX_CUDA_SELFTEST
+#include "selftest.hpp"
+#endif
 #if FNX_HIP
 #include "hip/selftest_policy.hpp"
 #include "selftest.hpp"
@@ -149,15 +152,27 @@ void check_cards() {
         // compute capability. Any other card would find no kernels
         {
             bool built = false;
+#if FNX_GFX906
+            // gfx906 Task E: the Makefile.gfx906 build has gfx906 code objects only (MI50/MI60; gcnArchName "gfx906:sramecc+:xnack-")
+            if (std::strncmp(prop.gcnArchName, "gfx906", 6) == 0 && (prop.gcnArchName[6] == '\0' || prop.gcnArchName[6] == ':')) built = true;
+            if (!built)
+                throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
+                                         " and this build (FNX_GFX906) has kernels for gfx906 only");
+#else
             for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103"})
                 if (std::strncmp(prop.gcnArchName, a, 7) == 0) built = true;
             if (!built)
                 throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
                                          " and this build has kernels for gfx1201, gfx1200 and gfx1100..gfx1103 only");
+#endif
         }
         (void) FNX_ARCH;
 #else
-        require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_ARCH);
+        // FNX_CARD_ARCH (Makefile.v100): the code is generated for this card while FNX_ARCH picks the compute paths
+#ifndef FNX_CARD_ARCH
+#define FNX_CARD_ARCH FNX_ARCH
+#endif
+        require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_CARD_ARCH);
 #endif
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
@@ -167,8 +182,23 @@ void check_cards() {
         if (!skip_bar1) check_bar1(dev, bdf, dir, prop);
 #endif
     }
+#if !FNX_HIP && FNX_CUDA_SELFTEST
+    if (env_flag("FNX_SELFTEST"))
+        for (int dev = 0; dev < NCARD; ++dev) {
+            std::string covered;
+            const std::string bad = selftest_card(dev, covered);
+            if (!bad.empty()) throw std::runtime_error("the kernel self-test failed on card " + std::to_string(dev) + ": " + bad);
+            std::fprintf(stderr, "fnx: self-test passed: %s\n", covered.c_str());
+        }
+#endif
 #if FNX_HIP
     // a card Strata has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
+#if FNX_GFX906
+    // gfx906 Task E: selftest_decide runs the self-test on every arch but gfx1201 whatever FNX_SELFTEST says; FNX_SELFTEST=0 skips it here
+    if (const char* st = std::getenv("FNX_SELFTEST"); st && std::strcmp(st, "0") == 0)
+        std::fprintf(stderr, "fnx: gfx906: FNX_SELFTEST=0: the kernel self-test is SKIPPED (run once with FNX_SELFTEST=1 before trusting output)\n");
+    else
+#endif
     {
         cudaDeviceProp prop;
         ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
@@ -1558,6 +1588,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         ck(cudaGetDeviceCount(&ndev), "cudaGetDeviceCount");
         // a build for another count than the cards it is given is a config or build mistake (a 2-card binary on
         // prod's three would serve, slower): CUDA_VISIBLE_DEVICES (the config's "gpu") must name exactly NCARD
+#if FNX_GFX906
+        // gfx906 Task E: one visible MI50 carries both logical cards (gfx906_compat.h maps card c to device c % ndev);
+        // the cards then share its memory, queues and CUs. Any other mismatch stays the build/config mistake below
+        if (ndev == 1 && NCARD > 1)
+            std::fprintf(stderr, "fnx: gfx906: built for %d cards, 1 visible: all %d logical cards on device 0 (shared VRAM; "
+                                 "FNX_PEER=0 FNX_PF_RCCL=0 required)\n", NCARD, NCARD);
+        else
+#endif
         if (ndev != NCARD)
             throw std::runtime_error("fnx: built for " + std::to_string(NCARD) + " cards (FNX_NCARD), " + std::to_string(ndev) +
                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
@@ -1587,8 +1625,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #else
     const std::string p = "qwen4exp.";
 #if FNX_Q35
-    // block_count holds the draft (nextn) layer too
-    if (g.i(p + "block_count") != NL + 1 || !g.has(p + "nextn_predict_layers") || g.i(p + "nextn_predict_layers") != 1 ||
+    // block_count holds the draft (nextn) layer too. gfx906 Task E: or a file without it (block_count NL, no nextn_predict_layers,
+    // e.g. the Q4_K_M quant): the engine then runs without the draft layer (sfnx without --mtp, --spec 0)
+    const int64_t nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
+    if (nextn == 0) std::fprintf(stderr, "q35: this GGUF has no draft (nextn) layer: run without --mtp, --spec 0\n");
+    if (nextn > 1 || g.i(p + "block_count") != NL + nextn ||
         g.i(p + "expert_shared_feed_forward_length") != FF_SH || g.i(p + "embedding_length_per_layer_input") != PLE_DIM ||
 #else
     if (g.i(p + "block_count") != NL ||
@@ -1637,8 +1678,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #else
     ple_table = &g.t("per_layer_token_embd.weight");
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+    // gfx906 Task E: the Q4_K_M quant ships the PLE table as Q5_0; the host gather (engine.cu embed_rows) dequantizes it too
+    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_Q5_0)
+        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 nor Q5_0 (the host's PLE rows read those)");
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so they go to RAM, last (model_loaded)
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);

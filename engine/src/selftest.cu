@@ -39,6 +39,14 @@ struct Rng {
     float unit() { return (float) (next() & 0xffff) / 65536.0f; }
 };
 
+// gfx906 Task G: every test runs on one stream of its own (g_st), destroyed when the tests end. The legacy-stream copies went through fnx_hip.h's
+// per-thread side/zero streams and the launches through the null stream: streams that outlive the self-test hold HIP hardware queues
+// (GPU_MAX_HW_QUEUES, round robin), which moved the engine's later streams onto other queues; with two logical cards on one GPU that put a
+// cross-card spin wait ahead of its signal in one queue ("window: a ring sum timed out" at warm-up, every start with FNX_SELFTEST=1).
+cudaStream_t g_st = nullptr;
+cudaError_t st_sync() { return cudaStreamSynchronize(g_st); }
+void st_memset(void* p, size_t n) { hipMemsetAsync(p, 0, n, g_st); hipStreamSynchronize(g_st); }
+
 std::string cuerr(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
 
 template <typename T> struct Dev {
@@ -51,16 +59,18 @@ template <typename T> struct Dev {
         if (p) cudaFree(p);
     }
     bool ok() const { return p != nullptr; }
-    void up(const std::vector<T>& h) { cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice); }
+    void up(const std::vector<T>& h) { hipMemcpyAsync(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice, g_st); hipStreamSynchronize(g_st); }
     std::vector<T> down() const {
         std::vector<T> h(n);
-        cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        hipMemcpyAsync(h.data(), p, n * sizeof(T), hipMemcpyDeviceToHost, g_st);
+        hipStreamSynchronize(g_st);
         return h;
     }
 };
 
-uint16_t h16(float x) { return __half_as_ushort(__float2half(x)); }
+uint16_t h16(float x) { const __half h = __float2half(x); uint16_t u; std::memcpy(&u, &h, 2); return u; }   // gfx906: __half_as_ushort does not overload here
 
+#if !FNX_GFX906   // gfx906 has no WMMA/MFMA: the stand-in is not built, its case is not in tests[]
 // ---- wmma: C = A B for one 16 x 16 x 16 tile, A and B in the layout LA / LB (ldm 24), stored row- or column-major
 constexpr int T1_LD = 24;
 template <typename LA, typename LB>
@@ -78,10 +88,10 @@ __global__ void k_t1(const __half* a, const __half* b, float* c_row, float* c_co
 }
 template <typename LA, typename LB> std::string t1_case(const char* name, bool a_row, bool b_col, const std::vector<float>& A, const std::vector<float>& B,
                                                          const __half* da, const __half* db, Dev<float>& cr, Dev<float>& cc) {
-    cudaMemset(cr.p, 0, cr.n * 4);
-    cudaMemset(cc.p, 0, cc.n * 4);
-    k_t1<LA, LB><<<1, 32>>>(da, db, cr.p, cc.p);
-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, name);
+    st_memset(cr.p, cr.n * 4);
+    st_memset(cc.p, cc.n * 4);
+    k_t1<LA, LB><<<1, 32, 0, g_st>>>(da, db, cr.p, cc.p);
+    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, name);
     const std::vector<float> r = cr.down(), c = cc.down();
     int bad = 0;
     for (int m = 0; m < 16; ++m)
@@ -123,6 +133,8 @@ std::string test_wmma() {
     if (!(e = t1_case<col_major, row_major>("A col, B row", false, false, A, B, pa, pb, cr, cc)).empty()) return e;
     return "";
 }
+
+#endif  // !FNX_GFX906 (wmma)
 
 // ---- expert: moe_gate_up_mma on a Q8_0 matrix
 std::string test_expert() {
@@ -166,7 +178,7 @@ std::string test_expert() {
     dx.up(xh);
     dj.up(jobs);
     dn.up(std::vector<int>{2});
-    cudaMemset(dout.p, 0, dout.n * 4);
+    st_memset(dout.p, dout.n * 4);
     DW A;
     A.p = dw.p;
     A.type = T_Q8_0;
@@ -174,11 +186,11 @@ std::string test_expert() {
     A.n_out = nrows;
     A.row_bytes = row_bytes;
     try {
-        moe_gate_up_mma(A, w.size(), dj.p, dn.p, 2, dx.p, dout.p, nullptr);
+        moe_gate_up_mma(A, w.size(), dj.p, dn.p, 2, dx.p, dout.p, g_st);
     } catch (const std::exception& ex) {
         return std::string("expert tile: ") + ex.what();
     }
-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "expert tile");
+    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "expert tile");
     const std::vector<float> out = dout.down();
     int bad = 0;
     for (int t = 0; t < ntok; ++t)
@@ -188,7 +200,33 @@ std::string test_expert() {
                 const double term = (double) wf[(size_t) r * ncols + k] * (double) xf[(size_t) t * ncols + k];
                 ref += term, mag += std::fabs(term);
             }
+#if FNX_ARCH < 70
+            // gfx906 Task G: below sm_70 moe_gate_up_mma is p100_moe (p100_moe.cu), the FP16 HFMA2 expert kernel: per 64 columns a half2
+            // accumulator (lane x the even columns, y the odd ones) takes 32 fused f16 FMAs each, starting at the uint4 chunk (r % 128 / 8) & 7
+            // and wrapping, then folds into an f32 sum. The 1e-4 rule below is for f32-accumulating WMMA tiles; f16 sums of 32 terms are
+            // legitimately ~5e-4 of mag off (measured; all FNX_PF_JOBV modes give the same bits). So here the check is exact: the kernel's
+            // own arithmetic emulated on the host must match bit for bit (a wrong lane, row, token or job is off by whole products),
+            // plus the f16 summation bound against the exact sum (32 terms a lane, u = 2^-11 -> 32 * 2^-11 of mag) as a backstop.
+            float emu = 0.f;
+            const int cc0 = ((r % 128) / 8) & 7;
+            for (int u0 = 0; u0 < ncols / 8; u0 += 8) {
+                _Float16 hx = 0, hy = 0;
+                for (int c = 0; c < 8; ++c) {
+                    const int cu = u0 + ((cc0 + c) & 7);
+                    for (int p = 0; p < 4; ++p) {
+                        const int k = cu * 8 + 2 * p;
+                        const size_t wi = (size_t) r * ncols + k, xi = (size_t) t * ncols + k;
+                        hx = (_Float16) ((double) (_Float16) wf[wi] * (double) (_Float16) xf[xi] + (double) hx);
+                        hy = (_Float16) ((double) (_Float16) wf[wi + 1] * (double) (_Float16) xf[xi + 1] + (double) hy);
+                    }
+                }
+                emu += (float) hx + (float) hy;
+            }
+            const float got = out[(size_t) t * nrows + r];
+            if (std::memcmp(&got, &emu, 4) != 0 || std::fabs((double) got - ref) > 32.0 / 2048.0 * mag) ++bad;
+#else
             if (std::fabs((double) out[(size_t) t * nrows + r] - ref) > 1e-4 * mag) ++bad;
+#endif
         }
     return bad ? "expert tile: " + std::to_string(bad) + " of " + std::to_string(ntok * nrows) + " values wrong" : "";
 }
@@ -208,12 +246,13 @@ std::string test_dense() {
     dx.up(x);
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return "dense product: hipBLAS would not start";
+    cublasSetStream(h, g_st);
     const float one = 1.f, zero = 0.f;
     const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, dw.p, CUDA_R_16F, cols, dx.p, CUDA_R_16F, cols, &zero, dout.p, CUDA_R_32F, rows,
                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cublasDestroy(h);
     if (st != CUBLAS_STATUS_SUCCESS) return "dense product: hipBLAS GemmEx failed (status " + std::to_string((int) st) + ")";
-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "dense product");
+    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "dense product");
     const std::vector<float> out = dout.down();
     int bad = 0;
     for (int t = 0; t < C; ++t)
@@ -245,8 +284,8 @@ std::string test_dp4a() {
     Dev<int> da(n), db(n), dc(n), dout(n);
     if (!da.ok() || !db.ok() || !dc.ok() || !dout.ok()) return "dp4a: allocation failed";
     da.up(a), db.up(b), dc.up(c);
-    k_t4<<<16, 256>>>(da.p, db.p, dc.p, dout.p, n);
-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "dp4a");
+    k_t4<<<16, 256, 0, g_st>>>(da.p, db.p, dc.p, dout.p, n);
+    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "dp4a");
     const std::vector<int> out = dout.down();
     int bad = 0;
     for (int i = 0; i < n; ++i) bad += out[i] != ref[i];
@@ -266,11 +305,11 @@ std::string test_gdn() {
     if (!dS.ok() || !dc.ok() || !dg.ok() || !db.ok() || !dout.ok()) return "recurrent step: allocation failed";
     dS.up(S), dc.up(conv), dg.up(g), db.up(beta);
     try {
-        gdn_step(dS.p, dc.p, dg.p, db.p, dout.p, nk, nv, ch, T, nullptr);
+        gdn_step(dS.p, dc.p, dg.p, db.p, dout.p, nk, nv, ch, T, g_st);
     } catch (const std::exception& ex) {
         return std::string("recurrent step: ") + ex.what();
     }
-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "recurrent step");
+    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "recurrent step");
     const std::vector<float> o = dout.down(), S1 = dS.down();
     // the reference: S[lv][col][r] (the kernel's layout: row `col` of the head's state, 128 floats), kv = S . k, delta = (v - g kv) beta, S = g S + k delta, o = S . q / sqrt(HS)
     const double scale = 1.0 / std::sqrt((double) HS);
@@ -306,10 +345,16 @@ std::string test_gdn() {
 // the tests on device `dev`; "" when all passed (covered: what ran), else the first failure in a few words
 std::string selftest_card(int dev, std::string& covered) {
     if (cudaError_t e = cudaSetDevice(dev); e != cudaSuccess) return cuerr(e, "cudaSetDevice");
+    if (cudaError_t e = cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking); e != cudaSuccess) return cuerr(e, "self-test stream");
+    struct StGuard { ~StGuard() { cudaStreamSynchronize(g_st); cudaStreamDestroy(g_st); g_st = nullptr; } } st_guard;
     struct T {
         const char* name;
         std::string (*fn)();
-    } const tests[] = {{"wmma", test_wmma}, {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
+    } const tests[] = {
+#if !FNX_GFX906
+        {"wmma", test_wmma},
+#endif
+        {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
     covered.clear();
     for (const T& t : tests) {
         const std::string bad = t.fn();

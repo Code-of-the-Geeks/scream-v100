@@ -333,7 +333,11 @@ __device__ unsigned rr_tn;
 __device__ int rr_on;
 __device__ __forceinline__ unsigned long long rr_now() {
     unsigned long long t;
+#if FNX_GFX906
+    t = fnx_globaltimer();   // gfx906: wall_clock64() (100 MHz) in ns
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 

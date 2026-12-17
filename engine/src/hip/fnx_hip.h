@@ -4,7 +4,9 @@
 #include <hip/hip_runtime.h>
 #include <cuda_runtime.h>   // the tree's shim (include/strata/hip_compat): its names are redefined below, so it must come first
 
+#if !FNX_GFX906   // gfx906: gfx906_compat.h maps it through the logical->physical card map
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
+#endif
 #define cudaPointerAttributes hipPointerAttribute_t
 #define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaGetErrorName hipGetErrorName

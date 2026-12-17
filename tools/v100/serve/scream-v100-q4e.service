@@ -1,0 +1,23 @@
+[Unit]
+Description=Scream-v100 qwen4 Q4E engine brain
+# Q4E engine (Megla123 fork, sm_70) + Strata v0.2.9 server, Qwen4-35B-A3B UD-Q4_K_XL,
+# ctx 262144, MTP --spec 2, Dec-7 updated MTP draft layer via Q4E_MTP_BLOB (593,886,208 B)
+# Binds 100.64.0.11:8191 only (tailnet). Replaces split engine (scream-v100-brain, kept for rollback).
+# Spike A/B 2026-12-09: write +16%, edit +24%, read -5% vs split; numactl interleave = noise.
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+MemoryMax=infinity
+WorkingDirectory=/home/cotg/llmstuff/Strata-scream-v100
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/cotg/llmstuff/Strata-scream-v100/.venv/bin/python serve/server.py --engine strata --config /home/cotg/llmstuff/Strata-scream-v100/terminal/scream-v100-q4e.json --host 100.64.0.11 --port 8191 --no-api-key
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=60
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

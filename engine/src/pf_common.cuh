@@ -81,6 +81,7 @@ template <typename T> T* palloc(size_t n) {
 // FNX_HOSTRING: n zeroed values of page-locked, mapped, portable host memory both cards reach (the prompt path's exchange
 // buffers and flags), released by ~Engine
 template <typename T> T* hpalloc(size_t n) {
+    if (n == 0) n = 1;   // Task H: FNX_NCARD=1 sizes the cross-card buffers by NCARD - 1 = 0; a real (unused) word, never a null buffer
     void* p = nullptr;
     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);

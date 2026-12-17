@@ -1,0 +1,50 @@
+# Makefile.gfx906: compile + link the engine for gfx906 (MI50) with hipcc. Replaces the CUDA-only top-level CMakeLists.txt.
+# Driven by build-gfx906.sh (which does the --32g copy + patches); standalone use:
+#   make -f Makefile.gfx906 ENGINE=$PWD/engine B=$PWD/build-gfx906 MODEL=q35 -j6
+ROCM    ?= /opt/rocm-6.3.4
+HIPCC   ?= $(ROCM)/bin/hipcc
+ENGINE  ?= $(CURDIR)/engine
+B       ?= $(CURDIR)/build-gfx906
+# llama.cpp 3cf03257 (the pinned commit), headers only: git archive of ~/llmstuff/llama.cpp-q4 (see PORT_NOTES.md)
+GG      ?= $(CURDIR)/../ggml-pinned
+MODEL   ?= q35
+PF_JOB  ?= 96
+NCARD   ?= 2
+Q35     := $(if $(filter q35,$(MODEL)),1,0)
+S       := $(ENGINE)/src
+
+# the verified toolchain recipe (SPIKE-RESULTS): ROCm 6.3.4 headers first (Ubuntu's /usr/include/hip is newer and incompatible), gcc-15 libstdc++
+TC      := --rocm-path=$(ROCM) -isystem $(ROCM)/include -isystem /usr/include/c++/15 -isystem /usr/include/x86_64-linux-gnu/c++/15
+DEFS    := -DFNX_NCARD=$(NCARD) -DFNX_ARCH=60 -DFNX_27B=0 -DFNX_Q35=$(Q35) -DFNX_HOSTRING=1 -DFNX_HIP=1 -DFNX_GFX906=1 \
+           -DFNX_PF_JOB=$(PF_JOB) -DFNX_DIR=\"$(ENGINE)\" -DHIPBLAS_V2=1
+# vecdotq.cuh does #include "common.cuh" (quote form: its own directory first), so a copy of it sits beside our common.cuh shim
+GSH     := $(B)/ggml-shim
+INC     := -I$(GSH) -I$(S)/gfx906 -I$(S)/hip -I$(S) -I$(ENGINE)/tools -I$(GG)/ggml/src/ggml-cuda -I$(GG)/ggml/src -I$(GG)/ggml/include
+# not -ffast-math: the engine's sums are bit-reproducible by design (FNX_CPU_EXACT). -ffp-contract=fast = nvcc's default fmad.
+FLAGS   := $(TC) -O3 -std=c++17 -fno-fast-math -ffp-contract=fast -w -fno-gpu-rdc \
+           --offload-arch=gfx906 $(DEFS) $(INC) -include $(S)/gfx906/gfx906_compat.h -include $(S)/hip/fnx_hip.h
+LDFLAGS := $(TC) -L$(ROCM)/lib -Wl,-rpath,$(ROCM)/lib --offload-arch=gfx906 -lhipblas -lamdhip64 -lpthread -ldl
+
+CPP := gguf model store elastic session batch cpu_experts
+CU  := moe_mma p100_moe engine engine_common prefill dflash2 selftest
+OBJS := $(addprefix $(B)/,$(addsuffix .o,$(CPP) $(CU) sfnx) $(foreach p,0 1 2 3 4 5 6 7 8,kernels_p$(p).o))
+
+all: $(GSH)/vecdotq.cuh $(B)/strata-split-$(NCARD)
+$(GSH)/vecdotq.cuh: $(GG)/ggml/src/ggml-cuda/vecdotq.cuh $(S)/gfx906/common.cuh
+	@mkdir -p $(GSH); cp $(GG)/ggml/src/ggml-cuda/vecdotq.cuh $(S)/gfx906/common.cuh $(GSH)/
+$(OBJS): $(GSH)/vecdotq.cuh
+$(B)/strata-split-$(NCARD): $(OBJS)
+	$(HIPCC) -o $@ $^ $(LDFLAGS)
+$(B)/%.o: $(S)/%.cpp
+	@mkdir -p $(B); $(HIPCC) -x hip $(FLAGS) -c $< -o $@
+$(B)/%.o: $(S)/%.cu
+	@mkdir -p $(B); $(HIPCC) -x hip $(FLAGS) -c $< -o $@
+$(B)/sfnx.o: $(ENGINE)/tools/sfnx.cpp
+	@mkdir -p $(B); $(HIPCC) -x hip $(FLAGS) -c $< -o $@
+# kernels.cu is compiled in nine parts (FNX_KPART), as the CMake does with file(GENERATE)
+$(B)/kernels_p%.cu:
+	@mkdir -p $(B); printf '#define FNX_KPART $*\n#include "$(S)/kernels.cu"\n' > $@
+$(B)/kernels_p%.o: $(B)/kernels_p%.cu $(S)/kernels.cu
+	$(HIPCC) -x hip $(FLAGS) -c $< -o $@
+.SECONDARY:
+.PHONY: all

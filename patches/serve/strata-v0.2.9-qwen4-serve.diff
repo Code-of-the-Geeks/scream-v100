@@ -1,0 +1,61 @@
+diff --git a/serve/frontend.py b/serve/frontend.py
+index 4955193..1252a70 100644
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -51,7 +51,9 @@ class ChatTemplate:
+         env.filters["tojson"] = tojson
+         env.globals["raise_exception"] = raise_exception
+         self.source = Path(path).read_text(encoding="utf-8")
+-        self.template = env.from_string(self.source)
++        # Qwen4's template marks the assistant's text with transformers' {% generation %} block (for the assistant-token mask),
++        # which plain Jinja does not know: the tags go, their content stays, the rendered text is the same
++        self.template = env.from_string(re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", self.source))
+         self.caps = self._detect_caps()
+ 
+     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
+@@ -142,12 +144,17 @@ EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None,
+ _EFFORT_QWEN = dict(EFFORT)
+ _NUMERIC_EFFORT = False
+ 
++# Qwen4 (Qwen4-35B-A3B, the config's "family": "qwen4"): its template takes xhigh, high (its default), low and off; medium is
++# not one of them, so it reads as high, the template's own middle level
++EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
++                "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
++
+ 
+ def use_family(family: str | None) -> None:
+     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
+     global _NUMERIC_EFFORT
+     EFFORT.clear()
+-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
++    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else EFFORT_QWEN4 if family == "qwen4" else _EFFORT_QWEN)
+     _NUMERIC_EFFORT = family == "deepseek41"
+ 
+ 
+diff --git a/serve/server.py b/serve/server.py
+index 768f6bc..b6b566d 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -9314,7 +9314,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
+     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
+         svc.model_arch = cfg.get("arch") or "qwen4exp"
+-        svc.set_family(svc.model_arch if svc.model_arch == "deepseek41" else None)
++        # "family": "qwen4" in the config (Qwen4-35B-A3B: its own effort words, docs/QWEN4-35B.md); otherwise as before
++        svc.set_family(svc.model_arch if svc.model_arch == "deepseek41" else "qwen4" if cfg.get("family") == "qwen4" else None)
+         requested = cfg.get("parallel")
+         if requested is None:
+             args = cfg.get("args", [])
+diff --git a/tools/vision/gguf_meta.h b/tools/vision/gguf_meta.h
+index 2741a71..9c97fbe 100644
+--- a/tools/vision/gguf_meta.h
++++ b/tools/vision/gguf_meta.h
+@@ -86,6 +86,8 @@ inline bool copy_meta(const std::string& src, const std::string& dst, std::strin
+         if (type == GGUF_TYPE_STRING) {
+             std::string v;
+             if (!r.str(v)) { err = r.err; return false; }
++            // Qwen4-35B-A3B: a llama.cpp without the "qwen4" pre-tokenizer loads the vocabulary as "qwen35"
++            if (key == "tokenizer.ggml.pre" && v == "qwen4") v = "qwen35";
+             if (keep) gguf_set_val_str(out, key.c_str(), v.c_str());
+         } else if (type == GGUF_TYPE_ARRAY) {
+             uint32_t et = 0;

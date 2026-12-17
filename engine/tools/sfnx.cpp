@@ -48,6 +48,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+extern "C" void fnx_wait_stats_report(const char* tag);   // Task H, src/prefill.cu (FNX_WAIT_STATS=1)
 
 namespace fnx { void model_loaded(Model& m); void put_report(); void vram_step(const char* what); }   // model.cpp
 
@@ -113,7 +114,10 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+    if (a.gguf.empty()) throw std::runtime_error("--native is required");
+    // gfx906 Task E: --mtp is optional (this GGUF has no blk.40 draft layer); without it the decode is --spec 0 (lookup drafts only)
+    if (a.mtp_dir.empty() && a.K != 0) throw std::runtime_error("without --mtp run --spec 0 (no draft layer to draft from)");
+    if (a.mtp_dir.empty() && a.batch > 1) throw std::runtime_error("without --mtp only --batch 1 (the batched decoder drafts from the draft layer)");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -808,6 +812,7 @@ struct Server {
         std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
                       fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused);
         say(buf);
+        fnx_wait_stats_report("DONE");
     }
 
     // a prompt read the engine had no room for (fnx::Refused): ERR for the request, and no DONE (the front end reads
@@ -1148,7 +1153,7 @@ int main(int argc, char** argv) {
         fnx::vram_step("zacetek");
         m.emplace(a.gguf.c_str());
         fnx::vram_step("model");
-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+        if (!a.mtp_dir.empty()) mtp.emplace(*m, a.mtp_dir, a.draft_vocab);   // gfx906 Task E: optional
         fnx::vram_step("plast ugibanja");
 #if FNX_Q35
         if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
@@ -1158,7 +1163,7 @@ int main(int argc, char** argv) {
 #endif
         e.emplace(*m, a.max_ctx, a.batch);
         fnx::vram_step("pogon");
-        e->mtp_attach(*mtp);
+        if (mtp) e->mtp_attach(*mtp);
 #if FNX_Q35
         if (d2) e->d2_attach(*d2);
 #endif

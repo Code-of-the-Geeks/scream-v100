@@ -74,6 +74,7 @@ template <typename T> T* dalloc(size_t n, const char* file_ = __builtin_FILE(), 
 
 // n page-locked values every card can reach, released by ~Engine
 template <typename T> T* halloc(size_t n) {
+    if (n == 0) n = 1;   // Task H: FNX_NCARD=1 sizes the cross-card buffers by NCARD - 1 = 0; a real (unused) word, never a null buffer
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable);
     if (e != cudaSuccess) {
@@ -88,6 +89,7 @@ template <typename T> T* halloc(size_t n) {
 // FNX_HOSTRING: n zeroed values in page-locked, mapped, portable host memory that every card loads from and stores to
 // (the exchange buffers between the cards); released by ~Engine
 template <typename T> T* hxalloc(size_t n) {
+    if (n == 0) n = 1;   // Task H: FNX_NCARD=1 sizes the cross-card buffers by NCARD - 1 = 0; a real (unused) word, never a null buffer
     void* p = nullptr;
     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);

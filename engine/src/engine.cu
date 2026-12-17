@@ -176,13 +176,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+#if FNX_GFX906
+        // gfx906 Task E: logical cards sharing one device have no peer path: the host exchange, whatever FNX_PEER / FNX_PF_RCCL say
+        const bool shared_dev = fnx_phys_ndev() < NCARD;
+        const char* peer_env = shared_dev ? "0" : std::getenv("FNX_PEER");
+        const char* rccl_env = shared_dev ? "0" : std::getenv("FNX_PF_RCCL");
+#else
+        const char* peer_env = std::getenv("FNX_PEER");
+        const char* rccl_env = std::getenv("FNX_PF_RCCL");
+#endif
+        const PeerDecision pd = peer_decide(peer_env, PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
         peer_on = pd.use;
         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
         if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
+            const RcclDecision rd = rccl_decide(rccl_env, peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
                 std::shared_ptr<RcclState> st;
                 if (!rccl_open(devs, st, why)) return false;
                 rccl_ = st;
@@ -1682,6 +1691,20 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                         for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
                         continue;
                     }
+                    if (pt.type == T_Q5_0) {   // gfx906 Task E: 22 B blocks = f16 d, u32 qh (bit j = high bit of value j), 16 B qs
+                        std::memcpy(&dh, src + b * 22, 2);
+                        const float d = h2f(dh);
+                        uint32_t qh;
+                        std::memcpy(&qh, src + b * 22 + 2, 4);
+                        const uint8_t* qs = src + b * 22 + 6;
+                        for (int j = 0; j < 16; ++j) {
+                            const int x0 = (int) ((qs[j] & 15) | (((qh >> j) & 1) << 4)) - 16;
+                            const int x1 = (int) ((qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16;
+                            dst[j] = d * (float) x0;
+                            dst[j + 16] = d * (float) x1;
+                        }
+                        continue;
+                    }
                     std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
                     const float d = h2f(dh);
                     const uint8_t* qs = src + b * 18 + 2;
@@ -1721,7 +1744,11 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 namespace {
 __global__ void k_prof_stamp(unsigned long long* p) {
     unsigned long long t;
+#if FNX_GFX906
+    t = fnx_globaltimer();   // gfx906: wall_clock64() (100 MHz) in ns
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     *p = t;
 }
 constexpr int PROF_CAP = 4096;

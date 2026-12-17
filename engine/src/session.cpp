@@ -167,7 +167,9 @@ const char* finish_name(Finish f) {
 
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
+    // gfx906 Task E: K = 0 (--spec 0) runs without the draft layer: lookup drafts only, else one row a window
+    if (K_ < 0 || K_ + 1 > MAXT || (K_ == 0 && e_.has_mtp())) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1) + " (0 only without a draft layer)");
+    if (K_ > 0 && !e_.has_mtp()) throw std::runtime_error("session: K > 0 needs the draft layer (--mtp); run --spec 0 without it");
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     if (!cache_) throw std::runtime_error("session: no cache");
 }
@@ -853,7 +855,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
 #endif
         mtp_d1 = -1, mtp_p1 = 0.0;
-        if (!d2_have) {
+        if (!d2_have && K_ > 0) {
             d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
             mtp_d1 = d1;
             if (!e_.last_draft_cands.empty()) {
@@ -929,6 +931,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
 #endif
+        if (K_ == 0) {   // gfx906 Task E: no draft layer and no lookup run: a window of the one row
+            drafts.clear(), qs.clear();
+            continue;
+        }
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)

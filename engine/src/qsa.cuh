@@ -434,12 +434,12 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
             const unsigned k = j < nv ? key[j] : 0u;
             const bool in = j < nv && (k & mask) == prefix;
             const unsigned bin = in ? (k >> shift) & 255u : 256u;
-#if FNX_HIP
+#if FNX_HIP && !FNX_GFX906
             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
 #elif FNX_ARCH >= 70
             const unsigned peers = __match_any_sync(0xffffffffu, bin);
 #endif
-#if FNX_HIP || FNX_ARCH >= 70
+#if (FNX_HIP && !FNX_GFX906) || FNX_ARCH >= 70
             if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
 #else
             if (in) atomicAdd(&hist[bin], 1u);

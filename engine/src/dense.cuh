@@ -260,7 +260,11 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, 
 __device__ __forceinline__ half2 h8_h2(uint32_t x) { return *reinterpret_cast<half2*>(&x); }
 __device__ __forceinline__ uint32_t h8_prmt(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t d;
+#if FNX_GFX906
+    d = __byte_perm(a, b, c);   // v_perm_b32 (the selector nibble semantics match PTX prmt default mode)
+#else
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+#endif
     return d;
 }
 // four weight codes as two exact half2 (bytes 0, 1 and 2, 3)

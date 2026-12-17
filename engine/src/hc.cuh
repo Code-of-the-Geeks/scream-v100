@@ -216,6 +216,15 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         const int nrows = a.w_inj ? H_ROWS : LR;
         const bool live = row < (grp ? nrows : H_R0);   // a lane past the group's rows has nothing to do
         const int rr = live ? row : 0;
+#if FNX_HIP
+        const unsigned lmask = 0xffffffffu;
+#else
+        // v100: the shuffles' member mask is the lanes that reach them. The last warp of row group 1 has 16 live lanes (the inject rows)
+        // and 16 that skip both branches; a full mask there is undefined from sm_70 on (Volta's independent thread scheduling waits
+        // for the 16 that never come: the read hangs, docs/v100/NOTES.md section 5). Liveness is per row = per 4 lanes, the reduction
+        // stays inside 4 lanes: the same lanes add the same values in the same order as on a P100, bit for bit. A full warp: 0xffffffff
+        const unsigned lmask = __ballot_sync(0xffffffffu, live);
+#endif
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
         if (!live) {
@@ -238,7 +247,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                     if constexpr (H16) acc = fmaf(sc[q] * xd[k][ch / 4], dot8h(u[q], *reinterpret_cast<const uint4*>(&xq[k][ch * 8])), acc);
                     else acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i<hc_x(T)>(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(lmask, acc, o);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         } else {
@@ -258,7 +267,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                     acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
                            bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
                 }
-                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(lmask, acc, o);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
             }
         }
@@ -298,9 +307,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             for (int cc = 0; cc < HC; ++cc) {
                 const size_t urow = (size_t) cc * N + v2 * H_UPC + udd;
                 const int8_t* wp = a.w_up.q + urow * LR + uj * 32;
+#if !FNX_GFX906   // gfx906 has no prefetch instruction (and the PTX would not assemble): dropped, the loads just miss
                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp));
                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp + 16));
                 if (uj == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(a.w_up.d + urow * (LR / 32)));
+#else
+                (void) wp;
+#endif
             }
     grid_sync(a.bar, a.err, grid);
     if constexpr (ONE) {

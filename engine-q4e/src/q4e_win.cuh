@@ -4809,7 +4809,11 @@ __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ ta
 // the next kernel's weights into L2 while the card waits (the exchange, the recurrence's few blocks): a prefetch a 128-byte line
 __global__ void k_l2(const char* __restrict__ p, size_t n) {
     for (size_t o = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 128; o < n; o += (size_t) gridDim.x * blockDim.x * 128)
+#if Q4E_GFX906   // gfx906 has no prefetch instruction (the PTX would not assemble): a plain volatile load of the line warms L2 the same way
+        (void) *(volatile const char*) (p + o);
+#else
         asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
 }
 
 // k_w_argmax for the drafter: also the sum of exp(l - max) over this card's half (out: max, index, sum), for the draft's probability

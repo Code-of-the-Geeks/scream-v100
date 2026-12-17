@@ -1,0 +1,825 @@
+diff --git a/engine-q4e/src/q4e_win.cuh b/engine-q4e/src/q4e_win.cuh
+index ff11fd1..8129c4d 100644
+--- a/engine-q4e/src/q4e_win.cuh
++++ b/engine-q4e/src/q4e_win.cuh
+@@ -3577,7 +3577,11 @@ __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ ta
+ // the next kernel's weights into L2 while the card waits (the exchange, the recurrence's few blocks): a prefetch a 128-byte line
+ __global__ void k_l2(const char* __restrict__ p, size_t n) {
+     for (size_t o = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 128; o < n; o += (size_t) gridDim.x * blockDim.x * 128)
++#if Q4E_GFX906   // gfx906 has no prefetch instruction (the PTX would not assemble): a plain volatile load of the line warms L2 the same way
++        (void) *(volatile const char*) (p + o);
++#else
+         asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
++#endif
+ }
+ 
+ // k_w_argmax for the drafter: also the sum of exp(l - max) over this card's half (out: max, index, sum), for the draft's probability
+diff --git a/engine/src/card_split.hpp b/engine/src/card_split.hpp
+index 79c1212..88b4d79 100644
+--- a/engine/src/card_split.hpp
++++ b/engine/src/card_split.hpp
+@@ -10,7 +10,7 @@ namespace fnx {
+ // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
+ // head split: NCARD_MAX is the largest count that passes both). 2, 3, 4, 6, 8
+ constexpr int NCARD_MAX = 8;
+-constexpr bool ncard_ok(int n) { return n >= 2 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
++constexpr bool ncard_ok(int n) { return n >= 1 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
+ 
+ // Value heads in key-head order (index i = k * (NVH / NKH) + s for value head s * NKH + k: a key head's value heads
+ // side by side), dealt in n equal runs: card c takes i in [c NVH / n, (c + 1) NVH / n). Its key heads are the ones
+diff --git a/engine/src/dense.cuh b/engine/src/dense.cuh
+index 1ee3ea5..7ca3e2f 100644
+--- a/engine/src/dense.cuh
++++ b/engine/src/dense.cuh
+@@ -260,7 +260,11 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0,
+ __device__ __forceinline__ half2 h8_h2(uint32_t x) { return *reinterpret_cast<half2*>(&x); }
+ __device__ __forceinline__ uint32_t h8_prmt(uint32_t a, uint32_t b, uint32_t c) {
+     uint32_t d;
++#if FNX_GFX906
++    d = __byte_perm(a, b, c);   // v_perm_b32 (the selector nibble semantics match PTX prmt default mode)
++#else
+     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
++#endif
+     return d;
+ }
+ // four weight codes as two exact half2 (bytes 0, 1 and 2, 3)
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index cffba8c..0e0780c 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -174,13 +174,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     {
+         std::vector<int> devs;
+         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
++#if FNX_GFX906
++        // gfx906 Task E: logical cards sharing one device have no peer path: the host exchange, whatever FNX_PEER / FNX_PF_RCCL say
++        const bool shared_dev = fnx_phys_ndev() < NCARD;
++        const char* peer_env = shared_dev ? "0" : std::getenv("FNX_PEER");
++        const char* rccl_env = shared_dev ? "0" : std::getenv("FNX_PF_RCCL");
++#else
++        const char* peer_env = std::getenv("FNX_PEER");
++        const char* rccl_env = std::getenv("FNX_PF_RCCL");
++#endif
++        const PeerDecision pd = peer_decide(peer_env, PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+         peer_on = pd.use;
+         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+         if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
+-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
++            const RcclDecision rd = rccl_decide(rccl_env, peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
+                 std::shared_ptr<RcclState> st;
+                 if (!rccl_open(devs, st, why)) return false;
+                 rccl_ = st;
+@@ -1485,6 +1494,20 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+                         for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                         continue;
+                     }
++                    if (pt.type == T_Q5_0) {   // gfx906 Task E: 22 B blocks = f16 d, u32 qh (bit j = high bit of value j), 16 B qs
++                        std::memcpy(&dh, src + b * 22, 2);
++                        const float d = h2f(dh);
++                        uint32_t qh;
++                        std::memcpy(&qh, src + b * 22 + 2, 4);
++                        const uint8_t* qs = src + b * 22 + 6;
++                        for (int j = 0; j < 16; ++j) {
++                            const int x0 = (int) ((qs[j] & 15) | (((qh >> j) & 1) << 4)) - 16;
++                            const int x1 = (int) ((qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16;
++                            dst[j] = d * (float) x0;
++                            dst[j + 16] = d * (float) x1;
++                        }
++                        continue;
++                    }
+                     std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
+                     const float d = h2f(dh);
+                     const uint8_t* qs = src + b * 18 + 2;
+@@ -1524,7 +1547,11 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
+ namespace {
+ __global__ void k_prof_stamp(unsigned long long* p) {
+     unsigned long long t;
++#if FNX_GFX906
++    t = fnx_globaltimer();   // gfx906: wall_clock64() (100 MHz) in ns
++#else
+     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++#endif
+     *p = t;
+ }
+ constexpr int PROF_CAP = 4096;
+diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
+index 1c7930b..dba9aa2 100644
+--- a/engine/src/engine.hpp
++++ b/engine/src/engine.hpp
+@@ -98,6 +98,7 @@ public:
+     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
+     // from the VRAM left after the draft layer's weights are already on the cards
+     void mtp_attach(const Mtp& mtp);
++    bool has_mtp() const { return mtp_ != nullptr; }   // gfx906 Task E: the draft layer is optional (GGUF without blk.40)
+     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
+     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
+     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's
+diff --git a/engine/src/engine_parts.hpp b/engine/src/engine_parts.hpp
+index 67f29ac..e12c6ef 100644
+--- a/engine/src/engine_parts.hpp
++++ b/engine/src/engine_parts.hpp
+@@ -74,6 +74,7 @@ template <typename T> T* dalloc(size_t n, const char* file_ = __builtin_FILE(),
+ 
+ // n page-locked values every card can reach, released by ~Engine
+ template <typename T> T* halloc(size_t n) {
++    if (n == 0) n = 1;   // Task H: FNX_NCARD=1 sizes the cross-card buffers by NCARD - 1 = 0; a real (unused) word, never a null buffer
+     void* p = nullptr;
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable);
+     if (e != cudaSuccess) {
+@@ -88,6 +89,7 @@ template <typename T> T* halloc(size_t n) {
+ // FNX_HOSTRING: n zeroed values in page-locked, mapped, portable host memory that every card loads from and stores to
+ // (the exchange buffers between the cards); released by ~Engine
+ template <typename T> T* hxalloc(size_t n) {
++    if (n == 0) n = 1;   // Task H: FNX_NCARD=1 sizes the cross-card buffers by NCARD - 1 = 0; a real (unused) word, never a null buffer
+     void* p = nullptr;
+     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
+diff --git a/engine/src/hc.cuh b/engine/src/hc.cuh
+index 672c074..b9c6d73 100644
+--- a/engine/src/hc.cuh
++++ b/engine/src/hc.cuh
+@@ -298,9 +298,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
+             for (int cc = 0; cc < HC; ++cc) {
+                 const size_t urow = (size_t) cc * N + v2 * H_UPC + udd;
+                 const int8_t* wp = a.w_up.q + urow * LR + uj * 32;
++#if !FNX_GFX906   // gfx906 has no prefetch instruction (and the PTX would not assemble): dropped, the loads just miss
+                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp));
+                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp + 16));
+                 if (uj == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(a.w_up.d + urow * (LR / 32)));
++#else
++                (void) wp;
++#endif
+             }
+     grid_sync(a.bar, a.err, grid);
+     if constexpr (ONE) {
+diff --git a/engine/src/hip/cuda.h b/engine/src/hip/cuda.h
+index 6fdcca5..0b67b7b 100644
+--- a/engine/src/hip/cuda.h
++++ b/engine/src/hip/cuda.h
+@@ -2,6 +2,7 @@
+ // attention flags). The sources include <cuda.h>; the HIP build puts this directory first on the include path.
+ #pragma once
+ #include <hip/hip_runtime.h>
++#include <cstdio>
+ #include <cstdint>
+ 
+ typedef hipError_t CUresult;
+@@ -27,13 +28,47 @@ static __global__ void fnx_memop_write(volatile unsigned* p, unsigned v) {
+     *p = v;
+     __threadfence_system();
+ }
+-static __global__ void fnx_memop_wait(volatile unsigned* p, unsigned v) {
++// Task H (FNX_WAIT_STATS=1): host-mapped counters, filled by every fnx_memop_wait. ticks = wall_clock64 (constant-rate) units.
++struct FnxWaitStats {
++    unsigned long long n, timeouts, ticks, t_ticks;   // waits, waits that gave up, total ticks waited, ticks inside the timed-out waits
++    unsigned long long hist[6], hist_ticks[6];         // waits by duration: <1ms, <10ms, <100ms, <1s, <4s, >=4s (count, ticks)
++};
++static __global__ void fnx_memop_wait(volatile unsigned* p, unsigned v, FnxWaitStats* st, unsigned long long tpms) {
+     const long long t0 = clock64();
++    const unsigned long long w0 = st ? wall_clock64() : 0;
++    bool to = false;
+     while ((int) (*p - v) < 0) {   // wrapping >=
+         __builtin_amdgcn_s_sleep(1);
+-        if (clock64() - t0 > 8000000000LL) break;
++        if (clock64() - t0 > 8000000000LL) { to = true; break; }
+     }
+     __threadfence_system();
++    if (st) {
++        const unsigned long long d = wall_clock64() - w0;
++        const int b = d < tpms ? 0 : d < 10 * tpms ? 1 : d < 100 * tpms ? 2 : d < 1000 * tpms ? 3 : d < 4000 * tpms ? 4 : 5;
++        atomicAdd(&st->n, 1ull);
++        atomicAdd(&st->ticks, d);
++        atomicAdd(&st->hist[b], 1ull);
++        atomicAdd(&st->hist_ticks[b], d);
++        if (to) { atomicAdd(&st->timeouts, 1ull); atomicAdd(&st->t_ticks, d); }
++        __threadfence_system();
++    }
++}
++inline unsigned long long fnx_wait_tpms() {   // wall_clock64 ticks per ms
++    static const unsigned long long t = [] { int khz = 0; hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0); return (unsigned long long) (khz > 0 ? khz : 100000); }();
++    return t;
++}
++extern "C" void fnx_wait_stats_report(const char* tag);
++inline FnxWaitStats* fnx_wait_stats() {
++    static FnxWaitStats* s = []() -> FnxWaitStats* {
++        const char* e = std::getenv("FNX_WAIT_STATS");
++        if (!e || !*e || *e == '0') return nullptr;
++        void* q = nullptr;
++        if (hipHostMalloc(&q, sizeof(FnxWaitStats), hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return nullptr;
++        std::memset(q, 0, sizeof(FnxWaitStats));
++        std::atexit([] { fnx_wait_stats_report("exit"); });
++        return (FnxWaitStats*) q;
++    }();
++    return s;
+ }
+ inline bool fnx_native_memops() {
+     // default: kernels (see the comment above). With the runtime's native stream memory ops the prompt path's text varied from start to start on 4 cards
+@@ -48,7 +83,7 @@ inline CUresult cuStreamWriteValue32(CUstream s, CUdeviceptr p, uint32_t v, unsi
+ }
+ inline CUresult cuStreamWaitValue32(CUstream s, CUdeviceptr p, uint32_t v, unsigned flags) {
+     if (fnx_native_memops()) return hipStreamWaitValue32(s, reinterpret_cast<void*>(p), static_cast<int32_t>(v), flags, 0xffffffffu);
+-    fnx_memop_wait<<<1, 1, 0, s>>>(reinterpret_cast<volatile unsigned*>(p), v);
++    fnx_memop_wait<<<1, 1, 0, s>>>(reinterpret_cast<volatile unsigned*>(p), v, fnx_wait_stats(), fnx_wait_tpms());
+     return hipGetLastError();
+ }
+ inline CUresult cuInit(unsigned) { return hipInit(0); }
+diff --git a/engine/src/hip/fnx_hip.h b/engine/src/hip/fnx_hip.h
+index a5b4b23..f08709e 100644
+--- a/engine/src/hip/fnx_hip.h
++++ b/engine/src/hip/fnx_hip.h
+@@ -4,7 +4,9 @@
+ #include <hip/hip_runtime.h>
+ #include <cuda_runtime.h>   // the tree's shim (include/strata/hip_compat): its names are redefined below, so it must come first
+ 
++#if !FNX_GFX906   // gfx906: gfx906_compat.h maps it through the logical->physical card map
+ #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++#endif
+ #define cudaPointerAttributes hipPointerAttribute_t
+ #define cudaPointerGetAttributes hipPointerGetAttributes
+ #define cudaGetErrorName hipGetErrorName
+diff --git a/engine/src/kernels.cu b/engine/src/kernels.cu
+index eb5f9ca..f1c3437 100644
+--- a/engine/src/kernels.cu
++++ b/engine/src/kernels.cu
+@@ -18,7 +18,7 @@
+ #include <type_traits>
+ #include <vector>
+ 
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906   // gfx906: our gfx906/gfx906_compat.h owns the shuffle macros; no Strata hip_compat
+ // the tree's hip_compat/intrinsics.hpp names these as macros; ggml's HIP vendor header defines its own: it goes first, then ours return
+ #undef __vsubss4
+ #undef __vsub4
+@@ -29,7 +29,7 @@
+ #endif
+ #include "common.cuh"
+ #include "vecdotq.cuh"
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+ #undef __shfl_sync
+ #undef __shfl_up_sync
+ #undef __shfl_xor_sync
+@@ -999,7 +999,8 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
+         const float2 v = ring_x2(x, m, T, t, p);
+         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
+         const __half2 h = __floats2half2_rn(v.x, v.y);
+-        *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
++        if constexpr (NCARD > 1)   // Task H: one card has no peer to read the mailbox (and no mailbox: the ring buffers are sized by NCARD - 1)
++            *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
+         float2 sum = make_float2(0.f, 0.f);
+ #pragma unroll
+         for (int src = 0; src < NCARD; ++src) {
+@@ -1553,7 +1554,7 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
+         k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+         k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+     }
+-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++    if (ar.onehop || NCARD == 1) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     ck_launch("attn");
+ }
+@@ -1575,7 +1576,7 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
+     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
+     cudaStream_t s = (cudaStream_t) st;
+     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++    if (ar.onehop || NCARD == 1) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     ck_launch("attn finish");
+ }
+@@ -1728,6 +1729,11 @@ size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
+ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
+     ring_call_check(call, "ring_sum");
+     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
++    if constexpr (NCARD == 1) {   // Task H: one card: the "sum" is this card's addend (the one-hop kernel with no peers, any T; fp16-rounded as the cards' sum)
++        k_ring_a2a<<<std::max(4, std::min(240, (T * NP + 255) / 256)), 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
++        ck_launch("ring_sum (one card)");
++        return;
++    }
+     if (r.flags && T > MAXT) {
+         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
+         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));
+diff --git a/engine/src/model.cpp b/engine/src/model.cpp
+index 298c890..93dc400 100644
+--- a/engine/src/model.cpp
++++ b/engine/src/model.cpp
+@@ -149,11 +149,19 @@ void check_cards() {
+         // compute capability. Any other card would find no kernels
+         {
+             bool built = false;
++#if FNX_GFX906
++            // gfx906 Task E: the Makefile.gfx906 build has gfx906 code objects only (MI50/MI60; gcnArchName "gfx906:sramecc+:xnack-")
++            if (std::strncmp(prop.gcnArchName, "gfx906", 6) == 0 && (prop.gcnArchName[6] == '\0' || prop.gcnArchName[6] == ':')) built = true;
++            if (!built)
++                throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
++                                         " and this build (FNX_GFX906) has kernels for gfx906 only");
++#else
+             for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103"})
+                 if (std::strncmp(prop.gcnArchName, a, 7) == 0) built = true;
+             if (!built)
+                 throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
+                                          " and this build has kernels for gfx1201, gfx1200 and gfx1100..gfx1103 only");
++#endif
+         }
+         (void) FNX_ARCH;
+ #else
+@@ -169,6 +177,12 @@ void check_cards() {
+     }
+ #if FNX_HIP
+     // a card Strata has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
++#if FNX_GFX906
++    // gfx906 Task E: selftest_decide runs the self-test on every arch but gfx1201 whatever FNX_SELFTEST says; FNX_SELFTEST=0 skips it here
++    if (const char* st = std::getenv("FNX_SELFTEST"); st && std::strcmp(st, "0") == 0)
++        std::fprintf(stderr, "fnx: gfx906: FNX_SELFTEST=0: the kernel self-test is SKIPPED (run once with FNX_SELFTEST=1 before trusting output)\n");
++    else
++#endif
+     {
+         cudaDeviceProp prop;
+         ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+@@ -1555,6 +1569,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         ck(cudaGetDeviceCount(&ndev), "cudaGetDeviceCount");
+         // a build for another count than the cards it is given is a config or build mistake (a 2-card binary on
+         // prod's three would serve, slower): CUDA_VISIBLE_DEVICES (the config's "gpu") must name exactly NCARD
++#if FNX_GFX906
++        // gfx906 Task E: one visible MI50 carries both logical cards (gfx906_compat.h maps card c to device c % ndev);
++        // the cards then share its memory, queues and CUs. Any other mismatch stays the build/config mistake below
++        if (ndev == 1 && NCARD > 1)
++            std::fprintf(stderr, "fnx: gfx906: built for %d cards, 1 visible: all %d logical cards on device 0 (shared VRAM; "
++                                 "FNX_PEER=0 FNX_PF_RCCL=0 required)\n", NCARD, NCARD);
++        else
++#endif
+         if (ndev != NCARD)
+             throw std::runtime_error("fnx: built for " + std::to_string(NCARD) + " cards (FNX_NCARD), " + std::to_string(ndev) +
+                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
+@@ -1584,8 +1606,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ #else
+     const std::string p = "qwen4exp.";
+ #if FNX_Q35
+-    // block_count holds the draft (nextn) layer too
+-    if (g.i(p + "block_count") != NL + 1 || !g.has(p + "nextn_predict_layers") || g.i(p + "nextn_predict_layers") != 1 ||
++    // block_count holds the draft (nextn) layer too. gfx906 Task E: or a file without it (block_count NL, no nextn_predict_layers,
++    // e.g. the Q4_K_M quant): the engine then runs without the draft layer (sfnx without --mtp, --spec 0)
++    const int64_t nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    if (nextn == 0) std::fprintf(stderr, "q35: this GGUF has no draft (nextn) layer: run without --mtp, --spec 0\n");
++    if (nextn > 1 || g.i(p + "block_count") != NL + nextn ||
+         g.i(p + "expert_shared_feed_forward_length") != FF_SH || g.i(p + "embedding_length_per_layer_input") != PLE_DIM ||
+ #else
+     if (g.i(p + "block_count") != NL ||
+@@ -1634,8 +1659,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ #else
+     ple_table = &g.t("per_layer_token_embd.weight");
+     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
++    // gfx906 Task E: the Q4_K_M quant ships the PLE table as Q5_0; the host gather (engine.cu embed_rows) dequantizes it too
++    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_Q5_0)
++        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 nor Q5_0 (the host's PLE rows read those)");
+     vocab = (int) tok_embd->ne[1];
+     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so they go to RAM, last (model_loaded)
+     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
+diff --git a/engine/src/model.hpp b/engine/src/model.hpp
+index 01166cb..aa44d88 100644
+--- a/engine/src/model.hpp
++++ b/engine/src/model.hpp
+@@ -82,7 +82,7 @@ extern bool g_lat_split;
+ constexpr size_t LAT_BLOB = 1935376, LAT_TAIL = 1935360;
+ constexpr float NVFP4_PRE = 16.0f;
+ 
+-static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
++static_assert(ncard_ok(NCARD), "FNX_NCARD: 1 (Task H, one GPU), 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
+ // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
+ // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
+ // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
+diff --git a/engine/src/moe.cuh b/engine/src/moe.cuh
+index f62f9e9..0f5dda3 100644
+--- a/engine/src/moe.cuh
++++ b/engine/src/moe.cuh
+@@ -333,7 +333,11 @@ __device__ unsigned rr_tn;
+ __device__ int rr_on;
+ __device__ __forceinline__ unsigned long long rr_now() {
+     unsigned long long t;
++#if FNX_GFX906
++    t = fnx_globaltimer();   // gfx906: wall_clock64() (100 MHz) in ns
++#else
+     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++#endif
+     return t;
+ }
+ 
+diff --git a/engine/src/moe_mma.cu b/engine/src/moe_mma.cu
+index e6dbec6..9816557 100644
+--- a/engine/src/moe_mma.cu
++++ b/engine/src/moe_mma.cu
+@@ -11,7 +11,7 @@
+ #include <string>
+ 
+ #include "ggml.h"
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906   // gfx906: our gfx906/gfx906_compat.h owns the shuffle macros; no Strata hip_compat
+ // the tree's hip_compat/intrinsics.hpp names these as macros; ggml's HIP vendor header defines its own: it goes first, then ours return
+ #undef __vsubss4
+ #undef __vsub4
+@@ -21,7 +21,7 @@
+ #undef __shfl_xor_sync
+ #endif
+ #include "common.cuh"
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+ #undef __shfl_sync
+ #undef __shfl_up_sync
+ #undef __shfl_xor_sync
+diff --git a/engine/src/pf_common.cuh b/engine/src/pf_common.cuh
+index 74c8897..3382e08 100644
+--- a/engine/src/pf_common.cuh
++++ b/engine/src/pf_common.cuh
+@@ -81,6 +81,7 @@ template <typename T> T* palloc(size_t n) {
+ // FNX_HOSTRING: n zeroed values of page-locked, mapped, portable host memory both cards reach (the prompt path's exchange
+ // buffers and flags), released by ~Engine
+ template <typename T> T* hpalloc(size_t n) {
++    if (n == 0) n = 1;   // Task H: FNX_NCARD=1 sizes the cross-card buffers by NCARD - 1 = 0; a real (unused) word, never a null buffer
+     void* p = nullptr;
+     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
+diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
+index 9cf093c..0b30858 100644
+--- a/engine/src/prefill.cu
++++ b/engine/src/prefill.cu
+@@ -750,6 +750,10 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
+ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool rs_only = false) {
+     const unsigned seq = ++p.seq;
+     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C, m->lat);
++    if constexpr (NCARD == 1) {   // Task H: one card: x already is the sum (no ring, no flags)
++        ckc(cudaGetLastError(), "ring");
++        return;
++    }
+ #if FNX_HIP
+     if (p.rccl) {
+         const RcclApi& api = *(const RcclApi*) p.rc_api;
+@@ -777,7 +781,8 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned*
+ // into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every
+ // card makes the same calls in the same order (seq)
+ void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {
+-    static_assert(NCARD == 2, "pf_gather: two cards");
++    static_assert(NCARD == 2 || NCARD == 1, "pf_gather: two cards");
++    if constexpr (NCARD == 1) throw std::runtime_error("pf_gather: two cards only (Task H: not reachable at FNX_NCARD=1)");
+     const unsigned seq = ++p.gseq;
+     const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;
+     auto r0 = [&](int k) { return k * C / NCARD; };
+@@ -812,7 +817,8 @@ __global__ void k_lat_zadd(const __half* __restrict__ z, __half* __restrict__ r,
+ // of this card's groups into lrx (pf_lat_zadd adds this card's, a pass later). Every card makes the same calls in the same order (lseq), and
+ // the exchange is the last thing a card queues in its pass: the other card's send must be queued before this card queues more
+ void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
+-    static_assert(NCARD == 2, "pf_lat_swap: two cards");
++    static_assert(NCARD == 2 || NCARD == 1, "pf_lat_swap: two cards");
++    if constexpr (NCARD == 1) throw std::runtime_error("pf_lat_swap: two cards only (Task H: not reachable at FNX_NCARD=1)");
+     if (!p.lrx || !p.lflags || !p.lnflags) throw std::runtime_error("FNX_LAT_SPLIT: the prompt path's latent exchange buffers");
+     const unsigned seq = ++p.lseq;
+     const int set = (int) (seq & 1u), own = h * LAT_HW, oth = (1 - h) * LAT_HW;   // lat16's columns: this card's groups, the other's
+@@ -1309,7 +1315,7 @@ void Engine::prefill_alloc() {
+             own_event(r.fence_ev);
+         }
+         { const char* sk = std::getenv("FNX_PF_SEND"); r.send_kernel = sk && std::strcmp(sk, "kernel") == 0; }
+-        r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);
++        if constexpr (NCARD > 1) r.plan = r.direct ? pf_ring_plan_direct(NCARD, c) : pf_ring_plan(NCARD, c);   // Task H: one card has no ring (pf_ring returns before pf_ring_run)
+     }
+     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
+     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);
+@@ -1537,7 +1543,8 @@ void Engine::d2_pf_finish() {
+     if (from < 0 || n <= 0) return;
+     for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
+     // what a card did not sum itself comes from the other one
+-    static_assert(NCARD == 2, "d2_pf_finish: two cards");
++    static_assert(NCARD == 2 || NCARD == 1, "d2_pf_finish: two cards");
++    if constexpr (NCARD == 1) throw std::runtime_error("d2_pf_finish: two cards only (Task H: not reachable at FNX_NCARD=1)");
+     bool whole = true;
+     for (int c = 0; c < NCARD && whole; ++c) {
+         std::vector<char> have((size_t) n, 0), oth((size_t) n, 0);
+@@ -2316,3 +2323,22 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+ }
+ 
+ }  // namespace fnx
++
++// Task H: FNX_WAIT_STATS=1 report of the stream-wait spin kernels (hip/cuda.h), cumulative + delta since the last report, on stderr.
++extern "C" void fnx_wait_stats_report(const char* tag) {
++    FnxWaitStats* s = fnx_wait_stats();
++    if (!s) return;
++    static FnxWaitStats last{};
++    FnxWaitStats c;
++    std::memcpy(&c, (const void*) s, sizeof c);
++    const double tpms = (double) fnx_wait_tpms();
++    auto sec = [&](unsigned long long t) { return t / tpms / 1000.0; };
++    std::fprintf(stderr, "fnx waitstats [%s] waits=%llu (+%llu) timeouts=%llu (+%llu) timeout_s=%.2f (+%.2f) wait_s=%.2f (+%.2f) | delta hist <1ms %llu/%.2fs <10ms %llu/%.2fs <100ms %llu/%.2fs <1s %llu/%.2fs <4s %llu/%.2fs >=4s %llu/%.2fs\n",
++                 tag, c.n, c.n - last.n, c.timeouts, c.timeouts - last.timeouts, sec(c.t_ticks), sec(c.t_ticks - last.t_ticks), sec(c.ticks),
++                 sec(c.ticks - last.ticks), c.hist[0] - last.hist[0], sec(c.hist_ticks[0] - last.hist_ticks[0]), c.hist[1] - last.hist[1],
++                 sec(c.hist_ticks[1] - last.hist_ticks[1]), c.hist[2] - last.hist[2], sec(c.hist_ticks[2] - last.hist_ticks[2]), c.hist[3] - last.hist[3],
++                 sec(c.hist_ticks[3] - last.hist_ticks[3]), c.hist[4] - last.hist[4], sec(c.hist_ticks[4] - last.hist_ticks[4]), c.hist[5] - last.hist[5],
++                 sec(c.hist_ticks[5] - last.hist_ticks[5]));
++    std::fflush(stderr);
++    last = c;
++}
+diff --git a/engine/src/qsa.cuh b/engine/src/qsa.cuh
+index 4ab54a2..2536bfd 100644
+--- a/engine/src/qsa.cuh
++++ b/engine/src/qsa.cuh
+@@ -428,12 +428,12 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
+             const unsigned k = j < nv ? key[j] : 0u;
+             const bool in = j < nv && (k & mask) == prefix;
+             const unsigned bin = in ? (k >> shift) & 255u : 256u;
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+ #elif FNX_ARCH >= 70
+             const unsigned peers = __match_any_sync(0xffffffffu, bin);
+ #endif
+-#if FNX_HIP || FNX_ARCH >= 70
++#if (FNX_HIP && !FNX_GFX906) || FNX_ARCH >= 70
+             if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+ #else
+             if (in) atomicAdd(&hist[bin], 1u);
+diff --git a/engine/src/selftest.cu b/engine/src/selftest.cu
+index 89adefb..d678964 100644
+--- a/engine/src/selftest.cu
++++ b/engine/src/selftest.cu
+@@ -39,6 +39,14 @@ struct Rng {
+     float unit() { return (float) (next() & 0xffff) / 65536.0f; }
+ };
+ 
++// gfx906 Task G: every test runs on one stream of its own (g_st), destroyed when the tests end. The legacy-stream copies went through fnx_hip.h's
++// per-thread side/zero streams and the launches through the null stream: streams that outlive the self-test hold HIP hardware queues
++// (GPU_MAX_HW_QUEUES, round robin), which moved the engine's later streams onto other queues; with two logical cards on one GPU that put a
++// cross-card spin wait ahead of its signal in one queue ("window: a ring sum timed out" at warm-up, every start with FNX_SELFTEST=1).
++cudaStream_t g_st = nullptr;
++cudaError_t st_sync() { return cudaStreamSynchronize(g_st); }
++void st_memset(void* p, size_t n) { hipMemsetAsync(p, 0, n, g_st); hipStreamSynchronize(g_st); }
++
+ std::string cuerr(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
+ 
+ template <typename T> struct Dev {
+@@ -51,16 +59,18 @@ template <typename T> struct Dev {
+         if (p) cudaFree(p);
+     }
+     bool ok() const { return p != nullptr; }
+-    void up(const std::vector<T>& h) { cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice); }
++    void up(const std::vector<T>& h) { hipMemcpyAsync(p, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice, g_st); hipStreamSynchronize(g_st); }
+     std::vector<T> down() const {
+         std::vector<T> h(n);
+-        cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
++        hipMemcpyAsync(h.data(), p, n * sizeof(T), hipMemcpyDeviceToHost, g_st);
++        hipStreamSynchronize(g_st);
+         return h;
+     }
+ };
+ 
+-uint16_t h16(float x) { return __half_as_ushort(__float2half(x)); }
++uint16_t h16(float x) { const __half h = __float2half(x); uint16_t u; std::memcpy(&u, &h, 2); return u; }   // gfx906: __half_as_ushort does not overload here
+ 
++#if !FNX_GFX906   // gfx906 has no WMMA/MFMA: the stand-in is not built, its case is not in tests[]
+ // ---- wmma: C = A B for one 16 x 16 x 16 tile, A and B in the layout LA / LB (ldm 24), stored row- or column-major
+ constexpr int T1_LD = 24;
+ template <typename LA, typename LB>
+@@ -78,10 +88,10 @@ __global__ void k_t1(const __half* a, const __half* b, float* c_row, float* c_co
+ }
+ template <typename LA, typename LB> std::string t1_case(const char* name, bool a_row, bool b_col, const std::vector<float>& A, const std::vector<float>& B,
+                                                          const __half* da, const __half* db, Dev<float>& cr, Dev<float>& cc) {
+-    cudaMemset(cr.p, 0, cr.n * 4);
+-    cudaMemset(cc.p, 0, cc.n * 4);
+-    k_t1<LA, LB><<<1, 32>>>(da, db, cr.p, cc.p);
+-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, name);
++    st_memset(cr.p, cr.n * 4);
++    st_memset(cc.p, cc.n * 4);
++    k_t1<LA, LB><<<1, 32, 0, g_st>>>(da, db, cr.p, cc.p);
++    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, name);
+     const std::vector<float> r = cr.down(), c = cc.down();
+     int bad = 0;
+     for (int m = 0; m < 16; ++m)
+@@ -124,6 +134,8 @@ std::string test_wmma() {
+     return "";
+ }
+ 
++#endif  // !FNX_GFX906 (wmma)
++
+ // ---- expert: moe_gate_up_mma on a Q8_0 matrix
+ std::string test_expert() {
+     const int nrows = 96, ncols = 128, ntok = 45;
+@@ -166,7 +178,7 @@ std::string test_expert() {
+     dx.up(xh);
+     dj.up(jobs);
+     dn.up(std::vector<int>{2});
+-    cudaMemset(dout.p, 0, dout.n * 4);
++    st_memset(dout.p, dout.n * 4);
+     DW A;
+     A.p = dw.p;
+     A.type = T_Q8_0;
+@@ -174,11 +186,11 @@ std::string test_expert() {
+     A.n_out = nrows;
+     A.row_bytes = row_bytes;
+     try {
+-        moe_gate_up_mma(A, w.size(), dj.p, dn.p, 2, dx.p, dout.p, nullptr);
++        moe_gate_up_mma(A, w.size(), dj.p, dn.p, 2, dx.p, dout.p, g_st);
+     } catch (const std::exception& ex) {
+         return std::string("expert tile: ") + ex.what();
+     }
+-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "expert tile");
++    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "expert tile");
+     const std::vector<float> out = dout.down();
+     int bad = 0;
+     for (int t = 0; t < ntok; ++t)
+@@ -188,7 +200,33 @@ std::string test_expert() {
+                 const double term = (double) wf[(size_t) r * ncols + k] * (double) xf[(size_t) t * ncols + k];
+                 ref += term, mag += std::fabs(term);
+             }
++#if FNX_ARCH < 70
++            // gfx906 Task G: below sm_70 moe_gate_up_mma is p100_moe (p100_moe.cu), the FP16 HFMA2 expert kernel: per 64 columns a half2
++            // accumulator (lane x the even columns, y the odd ones) takes 32 fused f16 FMAs each, starting at the uint4 chunk (r % 128 / 8) & 7
++            // and wrapping, then folds into an f32 sum. The 1e-4 rule below is for f32-accumulating WMMA tiles; f16 sums of 32 terms are
++            // legitimately ~5e-4 of mag off (measured; all FNX_PF_JOBV modes give the same bits). So here the check is exact: the kernel's
++            // own arithmetic emulated on the host must match bit for bit (a wrong lane, row, token or job is off by whole products),
++            // plus the f16 summation bound against the exact sum (32 terms a lane, u = 2^-11 -> 32 * 2^-11 of mag) as a backstop.
++            float emu = 0.f;
++            const int cc0 = ((r % 128) / 8) & 7;
++            for (int u0 = 0; u0 < ncols / 8; u0 += 8) {
++                _Float16 hx = 0, hy = 0;
++                for (int c = 0; c < 8; ++c) {
++                    const int cu = u0 + ((cc0 + c) & 7);
++                    for (int p = 0; p < 4; ++p) {
++                        const int k = cu * 8 + 2 * p;
++                        const size_t wi = (size_t) r * ncols + k, xi = (size_t) t * ncols + k;
++                        hx = (_Float16) ((double) (_Float16) wf[wi] * (double) (_Float16) xf[xi] + (double) hx);
++                        hy = (_Float16) ((double) (_Float16) wf[wi + 1] * (double) (_Float16) xf[xi + 1] + (double) hy);
++                    }
++                }
++                emu += (float) hx + (float) hy;
++            }
++            const float got = out[(size_t) t * nrows + r];
++            if (std::memcmp(&got, &emu, 4) != 0 || std::fabs((double) got - ref) > 32.0 / 2048.0 * mag) ++bad;
++#else
+             if (std::fabs((double) out[(size_t) t * nrows + r] - ref) > 1e-4 * mag) ++bad;
++#endif
+         }
+     return bad ? "expert tile: " + std::to_string(bad) + " of " + std::to_string(ntok * nrows) + " values wrong" : "";
+ }
+@@ -208,12 +246,13 @@ std::string test_dense() {
+     dx.up(x);
+     cublasHandle_t h = nullptr;
+     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return "dense product: hipBLAS would not start";
++    cublasSetStream(h, g_st);
+     const float one = 1.f, zero = 0.f;
+     const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, dw.p, CUDA_R_16F, cols, dx.p, CUDA_R_16F, cols, &zero, dout.p, CUDA_R_32F, rows,
+                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+     cublasDestroy(h);
+     if (st != CUBLAS_STATUS_SUCCESS) return "dense product: hipBLAS GemmEx failed (status " + std::to_string((int) st) + ")";
+-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "dense product");
++    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "dense product");
+     const std::vector<float> out = dout.down();
+     int bad = 0;
+     for (int t = 0; t < C; ++t)
+@@ -245,8 +284,8 @@ std::string test_dp4a() {
+     Dev<int> da(n), db(n), dc(n), dout(n);
+     if (!da.ok() || !db.ok() || !dc.ok() || !dout.ok()) return "dp4a: allocation failed";
+     da.up(a), db.up(b), dc.up(c);
+-    k_t4<<<16, 256>>>(da.p, db.p, dc.p, dout.p, n);
+-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "dp4a");
++    k_t4<<<16, 256, 0, g_st>>>(da.p, db.p, dc.p, dout.p, n);
++    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "dp4a");
+     const std::vector<int> out = dout.down();
+     int bad = 0;
+     for (int i = 0; i < n; ++i) bad += out[i] != ref[i];
+@@ -266,11 +305,11 @@ std::string test_gdn() {
+     if (!dS.ok() || !dc.ok() || !dg.ok() || !db.ok() || !dout.ok()) return "recurrent step: allocation failed";
+     dS.up(S), dc.up(conv), dg.up(g), db.up(beta);
+     try {
+-        gdn_step(dS.p, dc.p, dg.p, db.p, dout.p, nk, nv, ch, T, nullptr);
++        gdn_step(dS.p, dc.p, dg.p, db.p, dout.p, nk, nv, ch, T, g_st);
+     } catch (const std::exception& ex) {
+         return std::string("recurrent step: ") + ex.what();
+     }
+-    if (cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return cuerr(e, "recurrent step");
++    if (cudaError_t e = st_sync(); e != cudaSuccess) return cuerr(e, "recurrent step");
+     const std::vector<float> o = dout.down(), S1 = dS.down();
+     // the reference: S[lv][col][r] (the kernel's layout: row `col` of the head's state, 128 floats), kv = S . k, delta = (v - g kv) beta, S = g S + k delta, o = S . q / sqrt(HS)
+     const double scale = 1.0 / std::sqrt((double) HS);
+@@ -306,10 +345,16 @@ std::string test_gdn() {
+ // the tests on device `dev`; "" when all passed (covered: what ran), else the first failure in a few words
+ std::string selftest_card(int dev, std::string& covered) {
+     if (cudaError_t e = cudaSetDevice(dev); e != cudaSuccess) return cuerr(e, "cudaSetDevice");
++    if (cudaError_t e = cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking); e != cudaSuccess) return cuerr(e, "self-test stream");
++    struct StGuard { ~StGuard() { cudaStreamSynchronize(g_st); cudaStreamDestroy(g_st); g_st = nullptr; } } st_guard;
+     struct T {
+         const char* name;
+         std::string (*fn)();
+-    } const tests[] = {{"wmma", test_wmma}, {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
++    } const tests[] = {
++#if !FNX_GFX906
++        {"wmma", test_wmma},
++#endif
++        {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
+     covered.clear();
+     for (const T& t : tests) {
+         const std::string bad = t.fn();
+diff --git a/engine/src/session.cpp b/engine/src/session.cpp
+index f1cb315..c0b3f6d 100644
+--- a/engine/src/session.cpp
++++ b/engine/src/session.cpp
+@@ -167,7 +167,9 @@ const char* finish_name(Finish f) {
+ 
+ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
+     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
+-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
++    // gfx906 Task E: K = 0 (--spec 0) runs without the draft layer: lookup drafts only, else one row a window
++    if (K_ < 0 || K_ + 1 > MAXT || (K_ == 0 && e_.has_mtp())) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1) + " (0 only without a draft layer)");
++    if (K_ > 0 && !e_.has_mtp()) throw std::runtime_error("session: K > 0 needs the draft layer (--mtp); run --spec 0 without it");
+     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+     if (!cache_) throw std::runtime_error("session: no cache");
+ }
+@@ -853,7 +855,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         }
+ #endif
+         mtp_d1 = -1, mtp_p1 = 0.0;
+-        if (!d2_have) {
++        if (!d2_have && K_ > 0) {
+             d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+             mtp_d1 = d1;
+             if (!e_.last_draft_cands.empty()) {
+@@ -929,6 +931,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             }
+         }
+ #endif
++        if (K_ == 0) {   // gfx906 Task E: no draft layer and no lookup run: a window of the one row
++            drafts.clear(), qs.clear();
++            continue;
++        }
+         // the MTP chain: each draft from the draft layer's own row for the one before
+         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+         // chain cost prose ~0.9 ms a round)
+diff --git a/engine/src/topk.cuh b/engine/src/topk.cuh
+index 1656cfc..fe2b75b 100644
+--- a/engine/src/topk.cuh
++++ b/engine/src/topk.cuh
+@@ -56,12 +56,12 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__
+             const unsigned k = j < n ? tk_key(L[j]) : 0u;
+             const bool in = j < n && (k & mask) == prefix;
+             const unsigned bin = in ? (k >> shift) & 255u : 256u;
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+ #elif FNX_ARCH >= 70
+             const unsigned peers = __match_any_sync(0xffffffffu, bin);
+ #endif
+-#if FNX_HIP || FNX_ARCH >= 70
++#if (FNX_HIP && !FNX_GFX906) || FNX_ARCH >= 70
+             if (in && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+ #else
+             if (in) atomicAdd(&hist[bin], 1u);
+diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
+index 1cd8b75..2a36396 100644
+--- a/engine/tools/sfnx.cpp
++++ b/engine/tools/sfnx.cpp
+@@ -48,6 +48,7 @@
+ #include "../src/env.hpp"
+ #include "../src/session.hpp"
+ #include "sfnx_input.hpp"
++extern "C" void fnx_wait_stats_report(const char* tag);   // Task H, src/prefill.cu (FNX_WAIT_STATS=1)
+ 
+ namespace fnx { void model_loaded(Model& m); void put_report(); void vram_step(const char* what); }   // model.cpp
+ 
+@@ -113,7 +114,10 @@ Args parse_args(int argc, char** argv) {
+         else throw std::runtime_error("unknown argument " + k);
+     }
+     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
++    if (a.gguf.empty()) throw std::runtime_error("--native is required");
++    // gfx906 Task E: --mtp is optional (this GGUF has no blk.40 draft layer); without it the decode is --spec 0 (lookup drafts only)
++    if (a.mtp_dir.empty() && a.K != 0) throw std::runtime_error("without --mtp run --spec 0 (no draft layer to draft from)");
++    if (a.mtp_dir.empty() && a.batch > 1) throw std::runtime_error("without --mtp only --batch 1 (the batched decoder drafts from the draft layer)");
+     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+     return a;
+@@ -808,6 +812,7 @@ struct Server {
+         std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
+                       fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused);
+         say(buf);
++        fnx_wait_stats_report("DONE");
+     }
+ 
+     // a prompt read the engine had no room for (fnx::Refused): ERR for the request, and no DONE (the front end reads
+@@ -1148,7 +1153,7 @@ int main(int argc, char** argv) {
+         fnx::vram_step("zacetek");
+         m.emplace(a.gguf.c_str());
+         fnx::vram_step("model");
+-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
++        if (!a.mtp_dir.empty()) mtp.emplace(*m, a.mtp_dir, a.draft_vocab);   // gfx906 Task E: optional
+         fnx::vram_step("plast ugibanja");
+ #if FNX_Q35
+         if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
+@@ -1158,7 +1163,7 @@ int main(int argc, char** argv) {
+ #endif
+         e.emplace(*m, a.max_ctx, a.batch);
+         fnx::vram_step("pogon");
+-        e->mtp_attach(*mtp);
++        if (mtp) e->mtp_attach(*mtp);
+ #if FNX_Q35
+         if (d2) e->d2_attach(*d2);
+ #endif

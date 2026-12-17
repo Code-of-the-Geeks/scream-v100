@@ -1,0 +1,454 @@
+diff --git a/engine-q4e/src/q4e_win.cuh b/engine-q4e/src/q4e_win.cuh
+index ff11fd1..8129c4d 100644
+--- a/engine-q4e/src/q4e_win.cuh
++++ b/engine-q4e/src/q4e_win.cuh
+@@ -3577,7 +3577,11 @@ __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ ta
+ // the next kernel's weights into L2 while the card waits (the exchange, the recurrence's few blocks): a prefetch a 128-byte line
+ __global__ void k_l2(const char* __restrict__ p, size_t n) {
+     for (size_t o = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 128; o < n; o += (size_t) gridDim.x * blockDim.x * 128)
++#if Q4E_GFX906   // gfx906 has no prefetch instruction (the PTX would not assemble): a plain volatile load of the line warms L2 the same way
++        (void) *(volatile const char*) (p + o);
++#else
+         asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
++#endif
+ }
+ 
+ // k_w_argmax for the drafter: also the sum of exp(l - max) over this card's half (out: max, index, sum), for the draft's probability
+diff --git a/engine/src/dense.cuh b/engine/src/dense.cuh
+index 1ee3ea5..7ca3e2f 100644
+--- a/engine/src/dense.cuh
++++ b/engine/src/dense.cuh
+@@ -260,7 +260,11 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0,
+ __device__ __forceinline__ half2 h8_h2(uint32_t x) { return *reinterpret_cast<half2*>(&x); }
+ __device__ __forceinline__ uint32_t h8_prmt(uint32_t a, uint32_t b, uint32_t c) {
+     uint32_t d;
++#if FNX_GFX906
++    d = __byte_perm(a, b, c);   // v_perm_b32 (the selector nibble semantics match PTX prmt default mode)
++#else
+     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
++#endif
+     return d;
+ }
+ // four weight codes as two exact half2 (bytes 0, 1 and 2, 3)
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index cffba8c..0e0780c 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -174,13 +174,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     {
+         std::vector<int> devs;
+         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
++#if FNX_GFX906
++        // gfx906 Task E: logical cards sharing one device have no peer path: the host exchange, whatever FNX_PEER / FNX_PF_RCCL say
++        const bool shared_dev = fnx_phys_ndev() < NCARD;
++        const char* peer_env = shared_dev ? "0" : std::getenv("FNX_PEER");
++        const char* rccl_env = shared_dev ? "0" : std::getenv("FNX_PF_RCCL");
++#else
++        const char* peer_env = std::getenv("FNX_PEER");
++        const char* rccl_env = std::getenv("FNX_PF_RCCL");
++#endif
++        const PeerDecision pd = peer_decide(peer_env, PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+         peer_on = pd.use;
+         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+         if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
+-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
++            const RcclDecision rd = rccl_decide(rccl_env, peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
+                 std::shared_ptr<RcclState> st;
+                 if (!rccl_open(devs, st, why)) return false;
+                 rccl_ = st;
+@@ -1485,6 +1494,20 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+                         for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                         continue;
+                     }
++                    if (pt.type == T_Q5_0) {   // gfx906 Task E: 22 B blocks = f16 d, u32 qh (bit j = high bit of value j), 16 B qs
++                        std::memcpy(&dh, src + b * 22, 2);
++                        const float d = h2f(dh);
++                        uint32_t qh;
++                        std::memcpy(&qh, src + b * 22 + 2, 4);
++                        const uint8_t* qs = src + b * 22 + 6;
++                        for (int j = 0; j < 16; ++j) {
++                            const int x0 = (int) ((qs[j] & 15) | (((qh >> j) & 1) << 4)) - 16;
++                            const int x1 = (int) ((qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16;
++                            dst[j] = d * (float) x0;
++                            dst[j + 16] = d * (float) x1;
++                        }
++                        continue;
++                    }
+                     std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
+                     const float d = h2f(dh);
+                     const uint8_t* qs = src + b * 18 + 2;
+@@ -1524,7 +1547,11 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
+ namespace {
+ __global__ void k_prof_stamp(unsigned long long* p) {
+     unsigned long long t;
++#if FNX_GFX906
++    t = fnx_globaltimer();   // gfx906: wall_clock64() (100 MHz) in ns
++#else
+     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++#endif
+     *p = t;
+ }
+ constexpr int PROF_CAP = 4096;
+diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
+index 1c7930b..dba9aa2 100644
+--- a/engine/src/engine.hpp
++++ b/engine/src/engine.hpp
+@@ -98,6 +98,7 @@ public:
+     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
+     // from the VRAM left after the draft layer's weights are already on the cards
+     void mtp_attach(const Mtp& mtp);
++    bool has_mtp() const { return mtp_ != nullptr; }   // gfx906 Task E: the draft layer is optional (GGUF without blk.40)
+     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
+     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
+     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's
+diff --git a/engine/src/hc.cuh b/engine/src/hc.cuh
+index 672c074..b9c6d73 100644
+--- a/engine/src/hc.cuh
++++ b/engine/src/hc.cuh
+@@ -298,9 +298,13 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
+             for (int cc = 0; cc < HC; ++cc) {
+                 const size_t urow = (size_t) cc * N + v2 * H_UPC + udd;
+                 const int8_t* wp = a.w_up.q + urow * LR + uj * 32;
++#if !FNX_GFX906   // gfx906 has no prefetch instruction (and the PTX would not assemble): dropped, the loads just miss
+                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp));
+                 asm volatile("prefetch.global.L2 [%0];" :: "l"(wp + 16));
+                 if (uj == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(a.w_up.d + urow * (LR / 32)));
++#else
++                (void) wp;
++#endif
+             }
+     grid_sync(a.bar, a.err, grid);
+     if constexpr (ONE) {
+diff --git a/engine/src/hip/fnx_hip.h b/engine/src/hip/fnx_hip.h
+index a5b4b23..f08709e 100644
+--- a/engine/src/hip/fnx_hip.h
++++ b/engine/src/hip/fnx_hip.h
+@@ -4,7 +4,9 @@
+ #include <hip/hip_runtime.h>
+ #include <cuda_runtime.h>   // the tree's shim (include/strata/hip_compat): its names are redefined below, so it must come first
+ 
++#if !FNX_GFX906   // gfx906: gfx906_compat.h maps it through the logical->physical card map
+ #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++#endif
+ #define cudaPointerAttributes hipPointerAttribute_t
+ #define cudaPointerGetAttributes hipPointerGetAttributes
+ #define cudaGetErrorName hipGetErrorName
+diff --git a/engine/src/kernels.cu b/engine/src/kernels.cu
+index eb5f9ca..43d22ad 100644
+--- a/engine/src/kernels.cu
++++ b/engine/src/kernels.cu
+@@ -18,7 +18,7 @@
+ #include <type_traits>
+ #include <vector>
+ 
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906   // gfx906: our gfx906/gfx906_compat.h owns the shuffle macros; no Strata hip_compat
+ // the tree's hip_compat/intrinsics.hpp names these as macros; ggml's HIP vendor header defines its own: it goes first, then ours return
+ #undef __vsubss4
+ #undef __vsub4
+@@ -29,7 +29,7 @@
+ #endif
+ #include "common.cuh"
+ #include "vecdotq.cuh"
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+ #undef __shfl_sync
+ #undef __shfl_up_sync
+ #undef __shfl_xor_sync
+diff --git a/engine/src/model.cpp b/engine/src/model.cpp
+index 298c890..93dc400 100644
+--- a/engine/src/model.cpp
++++ b/engine/src/model.cpp
+@@ -149,11 +149,19 @@ void check_cards() {
+         // compute capability. Any other card would find no kernels
+         {
+             bool built = false;
++#if FNX_GFX906
++            // gfx906 Task E: the Makefile.gfx906 build has gfx906 code objects only (MI50/MI60; gcnArchName "gfx906:sramecc+:xnack-")
++            if (std::strncmp(prop.gcnArchName, "gfx906", 6) == 0 && (prop.gcnArchName[6] == '\0' || prop.gcnArchName[6] == ':')) built = true;
++            if (!built)
++                throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
++                                         " and this build (FNX_GFX906) has kernels for gfx906 only");
++#else
+             for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103"})
+                 if (std::strncmp(prop.gcnArchName, a, 7) == 0) built = true;
+             if (!built)
+                 throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
+                                          " and this build has kernels for gfx1201, gfx1200 and gfx1100..gfx1103 only");
++#endif
+         }
+         (void) FNX_ARCH;
+ #else
+@@ -169,6 +177,12 @@ void check_cards() {
+     }
+ #if FNX_HIP
+     // a card Strata has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
++#if FNX_GFX906
++    // gfx906 Task E: selftest_decide runs the self-test on every arch but gfx1201 whatever FNX_SELFTEST says; FNX_SELFTEST=0 skips it here
++    if (const char* st = std::getenv("FNX_SELFTEST"); st && std::strcmp(st, "0") == 0)
++        std::fprintf(stderr, "fnx: gfx906: FNX_SELFTEST=0: the kernel self-test is SKIPPED (run once with FNX_SELFTEST=1 before trusting output)\n");
++    else
++#endif
+     {
+         cudaDeviceProp prop;
+         ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+@@ -1555,6 +1569,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         ck(cudaGetDeviceCount(&ndev), "cudaGetDeviceCount");
+         // a build for another count than the cards it is given is a config or build mistake (a 2-card binary on
+         // prod's three would serve, slower): CUDA_VISIBLE_DEVICES (the config's "gpu") must name exactly NCARD
++#if FNX_GFX906
++        // gfx906 Task E: one visible MI50 carries both logical cards (gfx906_compat.h maps card c to device c % ndev);
++        // the cards then share its memory, queues and CUs. Any other mismatch stays the build/config mistake below
++        if (ndev == 1 && NCARD > 1)
++            std::fprintf(stderr, "fnx: gfx906: built for %d cards, 1 visible: all %d logical cards on device 0 (shared VRAM; "
++                                 "FNX_PEER=0 FNX_PF_RCCL=0 required)\n", NCARD, NCARD);
++        else
++#endif
+         if (ndev != NCARD)
+             throw std::runtime_error("fnx: built for " + std::to_string(NCARD) + " cards (FNX_NCARD), " + std::to_string(ndev) +
+                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
+@@ -1584,8 +1606,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ #else
+     const std::string p = "qwen4exp.";
+ #if FNX_Q35
+-    // block_count holds the draft (nextn) layer too
+-    if (g.i(p + "block_count") != NL + 1 || !g.has(p + "nextn_predict_layers") || g.i(p + "nextn_predict_layers") != 1 ||
++    // block_count holds the draft (nextn) layer too. gfx906 Task E: or a file without it (block_count NL, no nextn_predict_layers,
++    // e.g. the Q4_K_M quant): the engine then runs without the draft layer (sfnx without --mtp, --spec 0)
++    const int64_t nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    if (nextn == 0) std::fprintf(stderr, "q35: this GGUF has no draft (nextn) layer: run without --mtp, --spec 0\n");
++    if (nextn > 1 || g.i(p + "block_count") != NL + nextn ||
+         g.i(p + "expert_shared_feed_forward_length") != FF_SH || g.i(p + "embedding_length_per_layer_input") != PLE_DIM ||
+ #else
+     if (g.i(p + "block_count") != NL ||
+@@ -1634,8 +1659,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ #else
+     ple_table = &g.t("per_layer_token_embd.weight");
+     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
++    // gfx906 Task E: the Q4_K_M quant ships the PLE table as Q5_0; the host gather (engine.cu embed_rows) dequantizes it too
++    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_Q5_0)
++        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 nor Q5_0 (the host's PLE rows read those)");
+     vocab = (int) tok_embd->ne[1];
+     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so they go to RAM, last (model_loaded)
+     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
+diff --git a/engine/src/moe.cuh b/engine/src/moe.cuh
+index f62f9e9..0f5dda3 100644
+--- a/engine/src/moe.cuh
++++ b/engine/src/moe.cuh
+@@ -333,7 +333,11 @@ __device__ unsigned rr_tn;
+ __device__ int rr_on;
+ __device__ __forceinline__ unsigned long long rr_now() {
+     unsigned long long t;
++#if FNX_GFX906
++    t = fnx_globaltimer();   // gfx906: wall_clock64() (100 MHz) in ns
++#else
+     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++#endif
+     return t;
+ }
+ 
+diff --git a/engine/src/moe_mma.cu b/engine/src/moe_mma.cu
+index e6dbec6..9816557 100644
+--- a/engine/src/moe_mma.cu
++++ b/engine/src/moe_mma.cu
+@@ -11,7 +11,7 @@
+ #include <string>
+ 
+ #include "ggml.h"
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906   // gfx906: our gfx906/gfx906_compat.h owns the shuffle macros; no Strata hip_compat
+ // the tree's hip_compat/intrinsics.hpp names these as macros; ggml's HIP vendor header defines its own: it goes first, then ours return
+ #undef __vsubss4
+ #undef __vsub4
+@@ -21,7 +21,7 @@
+ #undef __shfl_xor_sync
+ #endif
+ #include "common.cuh"
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+ #undef __shfl_sync
+ #undef __shfl_up_sync
+ #undef __shfl_xor_sync
+diff --git a/engine/src/qsa.cuh b/engine/src/qsa.cuh
+index 4ab54a2..2536bfd 100644
+--- a/engine/src/qsa.cuh
++++ b/engine/src/qsa.cuh
+@@ -428,12 +428,12 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
+             const unsigned k = j < nv ? key[j] : 0u;
+             const bool in = j < nv && (k & mask) == prefix;
+             const unsigned bin = in ? (k >> shift) & 255u : 256u;
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+ #elif FNX_ARCH >= 70
+             const unsigned peers = __match_any_sync(0xffffffffu, bin);
+ #endif
+-#if FNX_HIP || FNX_ARCH >= 70
++#if (FNX_HIP && !FNX_GFX906) || FNX_ARCH >= 70
+             if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+ #else
+             if (in) atomicAdd(&hist[bin], 1u);
+diff --git a/engine/src/selftest.cu b/engine/src/selftest.cu
+index 89adefb..26eb200 100644
+--- a/engine/src/selftest.cu
++++ b/engine/src/selftest.cu
+@@ -59,8 +59,9 @@ template <typename T> struct Dev {
+     }
+ };
+ 
+-uint16_t h16(float x) { return __half_as_ushort(__float2half(x)); }
++uint16_t h16(float x) { const __half h = __float2half(x); uint16_t u; std::memcpy(&u, &h, 2); return u; }   // gfx906: __half_as_ushort does not overload here
+ 
++#if !FNX_GFX906   // gfx906 has no WMMA/MFMA: the stand-in is not built, its case is not in tests[]
+ // ---- wmma: C = A B for one 16 x 16 x 16 tile, A and B in the layout LA / LB (ldm 24), stored row- or column-major
+ constexpr int T1_LD = 24;
+ template <typename LA, typename LB>
+@@ -124,6 +125,8 @@ std::string test_wmma() {
+     return "";
+ }
+ 
++#endif  // !FNX_GFX906 (wmma)
++
+ // ---- expert: moe_gate_up_mma on a Q8_0 matrix
+ std::string test_expert() {
+     const int nrows = 96, ncols = 128, ntok = 45;
+@@ -188,7 +191,33 @@ std::string test_expert() {
+                 const double term = (double) wf[(size_t) r * ncols + k] * (double) xf[(size_t) t * ncols + k];
+                 ref += term, mag += std::fabs(term);
+             }
++#if FNX_ARCH < 70
++            // gfx906 Task G: below sm_70 moe_gate_up_mma is p100_moe (p100_moe.cu), the FP16 HFMA2 expert kernel: per 64 columns a half2
++            // accumulator (lane x the even columns, y the odd ones) takes 32 fused f16 FMAs each, starting at the uint4 chunk (r % 128 / 8) & 7
++            // and wrapping, then folds into an f32 sum. The 1e-4 rule below is for f32-accumulating WMMA tiles; f16 sums of 32 terms are
++            // legitimately ~5e-4 of mag off (measured; all FNX_PF_JOBV modes give the same bits). So here the check is exact: the kernel's
++            // own arithmetic emulated on the host must match bit for bit (a wrong lane, row, token or job is off by whole products),
++            // plus the f16 summation bound against the exact sum (32 terms a lane, u = 2^-11 -> 32 * 2^-11 of mag) as a backstop.
++            float emu = 0.f;
++            const int cc0 = ((r % 128) / 8) & 7;
++            for (int u0 = 0; u0 < ncols / 8; u0 += 8) {
++                _Float16 hx = 0, hy = 0;
++                for (int c = 0; c < 8; ++c) {
++                    const int cu = u0 + ((cc0 + c) & 7);
++                    for (int p = 0; p < 4; ++p) {
++                        const int k = cu * 8 + 2 * p;
++                        const size_t wi = (size_t) r * ncols + k, xi = (size_t) t * ncols + k;
++                        hx = (_Float16) ((double) (_Float16) wf[wi] * (double) (_Float16) xf[xi] + (double) hx);
++                        hy = (_Float16) ((double) (_Float16) wf[wi + 1] * (double) (_Float16) xf[xi + 1] + (double) hy);
++                    }
++                }
++                emu += (float) hx + (float) hy;
++            }
++            const float got = out[(size_t) t * nrows + r];
++            if (std::memcmp(&got, &emu, 4) != 0 || std::fabs((double) got - ref) > 32.0 / 2048.0 * mag) ++bad;
++#else
+             if (std::fabs((double) out[(size_t) t * nrows + r] - ref) > 1e-4 * mag) ++bad;
++#endif
+         }
+     return bad ? "expert tile: " + std::to_string(bad) + " of " + std::to_string(ntok * nrows) + " values wrong" : "";
+ }
+@@ -309,7 +338,11 @@ std::string selftest_card(int dev, std::string& covered) {
+     struct T {
+         const char* name;
+         std::string (*fn)();
+-    } const tests[] = {{"wmma", test_wmma}, {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
++    } const tests[] = {
++#if !FNX_GFX906
++        {"wmma", test_wmma},
++#endif
++        {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
+     covered.clear();
+     for (const T& t : tests) {
+         const std::string bad = t.fn();
+diff --git a/engine/src/session.cpp b/engine/src/session.cpp
+index f1cb315..c0b3f6d 100644
+--- a/engine/src/session.cpp
++++ b/engine/src/session.cpp
+@@ -167,7 +167,9 @@ const char* finish_name(Finish f) {
+ 
+ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
+     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
+-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
++    // gfx906 Task E: K = 0 (--spec 0) runs without the draft layer: lookup drafts only, else one row a window
++    if (K_ < 0 || K_ + 1 > MAXT || (K_ == 0 && e_.has_mtp())) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1) + " (0 only without a draft layer)");
++    if (K_ > 0 && !e_.has_mtp()) throw std::runtime_error("session: K > 0 needs the draft layer (--mtp); run --spec 0 without it");
+     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+     if (!cache_) throw std::runtime_error("session: no cache");
+ }
+@@ -853,7 +855,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         }
+ #endif
+         mtp_d1 = -1, mtp_p1 = 0.0;
+-        if (!d2_have) {
++        if (!d2_have && K_ > 0) {
+             d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+             mtp_d1 = d1;
+             if (!e_.last_draft_cands.empty()) {
+@@ -929,6 +931,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             }
+         }
+ #endif
++        if (K_ == 0) {   // gfx906 Task E: no draft layer and no lookup run: a window of the one row
++            drafts.clear(), qs.clear();
++            continue;
++        }
+         // the MTP chain: each draft from the draft layer's own row for the one before
+         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+         // chain cost prose ~0.9 ms a round)
+diff --git a/engine/src/topk.cuh b/engine/src/topk.cuh
+index 1656cfc..fe2b75b 100644
+--- a/engine/src/topk.cuh
++++ b/engine/src/topk.cuh
+@@ -56,12 +56,12 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__
+             const unsigned k = j < n ? tk_key(L[j]) : 0u;
+             const bool in = j < n && (k & mask) == prefix;
+             const unsigned bin = in ? (k >> shift) & 255u : 256u;
+-#if FNX_HIP
++#if FNX_HIP && !FNX_GFX906
+             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+ #elif FNX_ARCH >= 70
+             const unsigned peers = __match_any_sync(0xffffffffu, bin);
+ #endif
+-#if FNX_HIP || FNX_ARCH >= 70
++#if (FNX_HIP && !FNX_GFX906) || FNX_ARCH >= 70
+             if (in && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+ #else
+             if (in) atomicAdd(&hist[bin], 1u);
+diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
+index 1cd8b75..381964e 100644
+--- a/engine/tools/sfnx.cpp
++++ b/engine/tools/sfnx.cpp
+@@ -113,7 +113,10 @@ Args parse_args(int argc, char** argv) {
+         else throw std::runtime_error("unknown argument " + k);
+     }
+     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
++    if (a.gguf.empty()) throw std::runtime_error("--native is required");
++    // gfx906 Task E: --mtp is optional (this GGUF has no blk.40 draft layer); without it the decode is --spec 0 (lookup drafts only)
++    if (a.mtp_dir.empty() && a.K != 0) throw std::runtime_error("without --mtp run --spec 0 (no draft layer to draft from)");
++    if (a.mtp_dir.empty() && a.batch > 1) throw std::runtime_error("without --mtp only --batch 1 (the batched decoder drafts from the draft layer)");
+     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+     return a;
+@@ -1148,7 +1151,7 @@ int main(int argc, char** argv) {
+         fnx::vram_step("zacetek");
+         m.emplace(a.gguf.c_str());
+         fnx::vram_step("model");
+-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
++        if (!a.mtp_dir.empty()) mtp.emplace(*m, a.mtp_dir, a.draft_vocab);   // gfx906 Task E: optional
+         fnx::vram_step("plast ugibanja");
+ #if FNX_Q35
+         if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
+@@ -1158,7 +1161,7 @@ int main(int argc, char** argv) {
+ #endif
+         e.emplace(*m, a.max_ctx, a.batch);
+         fnx::vram_step("pogon");
+-        e->mtp_attach(*mtp);
++        if (mtp) e->mtp_attach(*mtp);
+ #if FNX_Q35
+         if (d2) e->d2_attach(*d2);
+ #endif

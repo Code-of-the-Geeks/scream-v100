@@ -18,7 +18,7 @@
 #include <type_traits>
 #include <vector>
 
-#if FNX_HIP
+#if FNX_HIP && !FNX_GFX906   // gfx906: our gfx906/gfx906_compat.h owns the shuffle macros; no Strata hip_compat
 // the tree's hip_compat/intrinsics.hpp names these as macros; ggml's HIP vendor header defines its own: it goes first, then ours return
 #undef __vsubss4
 #undef __vsub4
@@ -29,7 +29,7 @@
 #endif
 #include "common.cuh"
 #include "vecdotq.cuh"
-#if FNX_HIP
+#if FNX_HIP && !FNX_GFX906
 #undef __shfl_sync
 #undef __shfl_up_sync
 #undef __shfl_xor_sync
@@ -1048,7 +1048,8 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
         const float2 v = ring_x2(x, m, T, t, p);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
         const __half2 h = __floats2half2_rn(v.x, v.y);
-        *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
+        if constexpr (NCARD > 1)   // Task H: one card has no peer to read the mailbox (and no mailbox: the ring buffers are sized by NCARD - 1)
+            *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
         float2 sum = make_float2(0.f, 0.f);
 #pragma unroll
         for (int src = 0; src < NCARD; ++src) {
@@ -1722,7 +1723,7 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
         k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
         k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     }
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    if (ar.onehop || NCARD == 1) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
 }
@@ -1744,7 +1745,7 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    if (ar.onehop || NCARD == 1) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn finish");
 }
@@ -1897,6 +1898,11 @@ size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+    if constexpr (NCARD == 1) {   // Task H: one card: the "sum" is this card's addend (the one-hop kernel with no peers, any T; fp16-rounded as the cards' sum)
+        k_ring_a2a<<<std::max(4, std::min(240, (T * NP + 255) / 256)), 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum (one card)");
+        return;
+    }
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));

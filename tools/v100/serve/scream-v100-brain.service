@@ -1,0 +1,21 @@
+[Unit]
+Description=Scream-v100 qwen4 UD-XL brain
+# Strata v0.2.9 server + strata-split-2 (sm_70, 2x V100), Qwen4-35B-A3B UD-Q4_K_XL, ctx 262144, MTP --spec 2
+# Binds 100.64.0.11:8191 only (tailnet). Notes: ~/scream-v100/docs/v100/NOTES.md section 15
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+MemoryMax=infinity
+WorkingDirectory=/home/cotg/llmstuff/Strata-scream-v100
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/cotg/llmstuff/Strata-scream-v100/.venv/bin/python serve/server.py --engine strata --config /home/cotg/llmstuff/Strata-scream-v100/terminal/scream-v100-brain.json --host 100.64.0.11 --port 8191 --no-api-key
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=60
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

@@ -82,7 +82,7 @@ extern bool g_lat_split;
 constexpr size_t LAT_BLOB = 1935376, LAT_TAIL = 1935360;
 constexpr float NVFP4_PRE = 16.0f;
 
-static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
+static_assert(ncard_ok(NCARD), "FNX_NCARD: 1 (Task H, one GPU), 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight

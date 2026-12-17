@@ -1,0 +1,55 @@
+# Makefile.v100: the two-card engine for 2x Tesla V100 (sm_70), CUDA 12.x. No HIP, no gfx906 shim.
+#   make -f Makefile.v100 -j4                  -> build-v100/strata-split-2
+# Native sm_70 code (-gencode) over the P100 compute paths (FNX_ARCH=60): the upstream sm_70 paths (FNX_ARCH=70, tensor-core
+# expert tiles) have no kernel for the repacked Q6_K experts of Qwen4-35B-A3B (moe_mma.cu). FNX_CARD_ARCH is what the card check
+# demands. Compile flags are engine/CMakeLists.txt's.
+CUDA    ?= /usr/local/cuda-12.9
+NVCC    ?= $(CUDA)/bin/nvcc
+HOSTCXX ?= g++-13
+ENGINE  ?= $(CURDIR)/engine
+B       ?= $(CURDIR)/build-v100
+# llama.cpp 3cf03257 (the pinned commit), headers only
+GG      ?= $(CURDIR)/../ggml-pinned
+MODEL   ?= q35
+PF_JOB  ?= 96
+NCARD   ?= 2
+ARCH    ?= 70
+PATHS   ?= 60
+# PTX ISA the SASS is generated from. PTX=60 (the documented Pascal-scheduling opt-in) does NOT cure the k_hc hang: shfl.sync keeps
+# its member-mask semantics on sm_70 whatever the PTX (tools/v100/probe/its_probe.cu hangs both ways; docs/v100/NOTES.md section 5)
+PTX     ?= 70
+Q35     := $(if $(filter q35,$(MODEL)),1,0)
+S       := $(ENGINE)/src
+
+DEFS    := -DNDEBUG -DFNX_NCARD=$(NCARD) -DFNX_ARCH=$(PATHS) -DFNX_CARD_ARCH=$(ARCH) -DFNX_27B=0 -DFNX_Q35=$(Q35) -DFNX_HOSTRING=1 \
+           -DFNX_CUDA_SELFTEST=1 -DFNX_PF_JOB=$(PF_JOB) -DFNX_DIR=\"$(ENGINE)\"
+INC     := -I$(S) -I$(ENGINE)/tools -I$(GG)/ggml/src/ggml-cuda -I$(GG)/ggml/src -I$(GG)/ggml/include
+CUFLAGS := -ccbin $(HOSTCXX) -O3 -std=c++17 -gencode arch=compute_$(PTX),code=sm_$(ARCH) --use_fast_math --expt-relaxed-constexpr \
+           -Wno-deprecated-gpu-targets $(DEFS) $(INC) -include $(ENGINE)/p100_compat.h
+
+CPP := gguf model store elastic session batch
+CU  := moe_mma p100_moe engine engine_common prefill dflash2 selftest
+OBJS := $(addprefix $(B)/,$(addsuffix .o,$(CPP) $(CU) sfnx cpu_experts wait_stats) $(foreach p,0 1 2 3 4 5 6 7 8,kernels_p$(p).o))
+
+all: $(B)/strata-split-$(NCARD)
+# FNX_WAIT_STATS: the linker wraps the stream wait (engine/src/v100/wait_stats.cpp), the engine's sources are not touched
+$(B)/strata-split-$(NCARD): $(OBJS)
+	$(NVCC) -ccbin $(HOSTCXX) -o $@ $^ -cudart shared -Xlinker --wrap=cuStreamWaitValue32_v2 -lcublas -lcuda -lpthread -ldl
+$(B)/%.o: $(S)/%.cpp
+	@mkdir -p $(B); $(NVCC) -x cu $(CUFLAGS) -c $< -o $@
+$(B)/%.o: $(S)/%.cu
+	@mkdir -p $(B); $(NVCC) $(CUFLAGS) -c $< -o $@
+$(B)/sfnx.o: $(ENGINE)/tools/sfnx.cpp
+	@mkdir -p $(B); $(NVCC) -x cu $(CUFLAGS) -c $< -o $@
+$(B)/selftest.o: $(S)/selftest.cu $(S)/v100/selftest_compat.h
+	@mkdir -p $(B); $(NVCC) $(CUFLAGS) -include $(S)/v100/selftest_compat.h -c $< -o $@
+$(B)/cpu_experts.o: $(S)/cpu_experts.cpp
+	@mkdir -p $(B); $(HOSTCXX) -O3 -std=c++17 $(DEFS) $(INC) -c $< -o $@
+$(B)/wait_stats.o: $(S)/v100/wait_stats.cpp
+	@mkdir -p $(B); $(HOSTCXX) -O2 -std=c++17 -I$(CUDA)/include -c $< -o $@
+$(B)/kernels_p%.cu:
+	@mkdir -p $(B); printf '#define FNX_KPART $*\n#include "$(S)/kernels.cu"\n' > $@
+$(B)/kernels_p%.o: $(B)/kernels_p%.cu $(S)/kernels.cu
+	$(NVCC) $(CUFLAGS) -c $< -o $@
+.SECONDARY:
+.PHONY: all

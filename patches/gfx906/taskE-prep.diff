@@ -1,0 +1,293 @@
+--- a/engine/src/engine.cu (Task C)
++++ b/engine/src/engine.cu (Task E-prep)
+@@ -174,13 +174,22 @@
+     {
+         std::vector<int> devs;
+         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
++#if FNX_GFX906
++        // gfx906 Task E: logical cards sharing one device have no peer path: the host exchange, whatever FNX_PEER / FNX_PF_RCCL say
++        const bool shared_dev = fnx_phys_ndev() < NCARD;
++        const char* peer_env = shared_dev ? "0" : std::getenv("FNX_PEER");
++        const char* rccl_env = shared_dev ? "0" : std::getenv("FNX_PF_RCCL");
++#else
++        const char* peer_env = std::getenv("FNX_PEER");
++        const char* rccl_env = std::getenv("FNX_PF_RCCL");
++#endif
++        const PeerDecision pd = peer_decide(peer_env, PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+         peer_on = pd.use;
+         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+         if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
+-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
++            const RcclDecision rd = rccl_decide(rccl_env, peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
+                 std::shared_ptr<RcclState> st;
+                 if (!rccl_open(devs, st, why)) return false;
+                 rccl_ = st;
+@@ -1485,6 +1494,20 @@
+                         for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                         continue;
+                     }
++                    if (pt.type == T_Q5_0) {   // gfx906 Task E: 22 B blocks = f16 d, u32 qh (bit j = high bit of value j), 16 B qs
++                        std::memcpy(&dh, src + b * 22, 2);
++                        const float d = h2f(dh);
++                        uint32_t qh;
++                        std::memcpy(&qh, src + b * 22 + 2, 4);
++                        const uint8_t* qs = src + b * 22 + 6;
++                        for (int j = 0; j < 16; ++j) {
++                            const int x0 = (int) ((qs[j] & 15) | (((qh >> j) & 1) << 4)) - 16;
++                            const int x1 = (int) ((qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16;
++                            dst[j] = d * (float) x0;
++                            dst[j + 16] = d * (float) x1;
++                        }
++                        continue;
++                    }
+                     std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
+                     const float d = h2f(dh);
+                     const uint8_t* qs = src + b * 18 + 2;
+--- a/engine/src/model.cpp (Task C)
++++ b/engine/src/model.cpp (Task E-prep)
+@@ -149,11 +149,19 @@
+         // compute capability. Any other card would find no kernels
+         {
+             bool built = false;
++#if FNX_GFX906
++            // gfx906 Task E: the Makefile.gfx906 build has gfx906 code objects only (MI50/MI60; gcnArchName "gfx906:sramecc+:xnack-")
++            if (std::strncmp(prop.gcnArchName, "gfx906", 6) == 0 && (prop.gcnArchName[6] == '\0' || prop.gcnArchName[6] == ':')) built = true;
++            if (!built)
++                throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
++                                         " and this build (FNX_GFX906) has kernels for gfx906 only");
++#else
+             for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103"})
+                 if (std::strncmp(prop.gcnArchName, a, 7) == 0) built = true;
+             if (!built)
+                 throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
+                                          " and this build has kernels for gfx1201, gfx1200 and gfx1100..gfx1103 only");
++#endif
+         }
+         (void) FNX_ARCH;
+ #else
+@@ -169,6 +177,12 @@
+     }
+ #if FNX_HIP
+     // a card Strata has not run the split on (anything but gfx1201): say so once, then check its kernels against a scalar reference before the model is loaded (hip/selftest_policy.hpp)
++#if FNX_GFX906
++    // gfx906 Task E: selftest_decide runs the self-test on every arch but gfx1201 whatever FNX_SELFTEST says; FNX_SELFTEST=0 skips it here
++    if (const char* st = std::getenv("FNX_SELFTEST"); st && std::strcmp(st, "0") == 0)
++        std::fprintf(stderr, "fnx: gfx906: FNX_SELFTEST=0: the kernel self-test is SKIPPED (run once with FNX_SELFTEST=1 before trusting output)\n");
++    else
++#endif
+     {
+         cudaDeviceProp prop;
+         ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+@@ -1555,6 +1569,14 @@
+         ck(cudaGetDeviceCount(&ndev), "cudaGetDeviceCount");
+         // a build for another count than the cards it is given is a config or build mistake (a 2-card binary on
+         // prod's three would serve, slower): CUDA_VISIBLE_DEVICES (the config's "gpu") must name exactly NCARD
++#if FNX_GFX906
++        // gfx906 Task E: one visible MI50 carries both logical cards (gfx906_compat.h maps card c to device c % ndev);
++        // the cards then share its memory, queues and CUs. Any other mismatch stays the build/config mistake below
++        if (ndev == 1 && NCARD > 1)
++            std::fprintf(stderr, "fnx: gfx906: built for %d cards, 1 visible: all %d logical cards on device 0 (shared VRAM; "
++                                 "FNX_PEER=0 FNX_PF_RCCL=0 required)\n", NCARD, NCARD);
++        else
++#endif
+         if (ndev != NCARD)
+             throw std::runtime_error("fnx: built for " + std::to_string(NCARD) + " cards (FNX_NCARD), " + std::to_string(ndev) +
+                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
+@@ -1584,8 +1606,11 @@
+ #else
+     const std::string p = "qwen4exp.";
+ #if FNX_Q35
+-    // block_count holds the draft (nextn) layer too
+-    if (g.i(p + "block_count") != NL + 1 || !g.has(p + "nextn_predict_layers") || g.i(p + "nextn_predict_layers") != 1 ||
++    // block_count holds the draft (nextn) layer too. gfx906 Task E: or a file without it (block_count NL, no nextn_predict_layers,
++    // e.g. the Q4_K_M quant): the engine then runs without the draft layer (sfnx without --mtp, --spec 0)
++    const int64_t nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    if (nextn == 0) std::fprintf(stderr, "q35: this GGUF has no draft (nextn) layer: run without --mtp, --spec 0\n");
++    if (nextn > 1 || g.i(p + "block_count") != NL + nextn ||
+         g.i(p + "expert_shared_feed_forward_length") != FF_SH || g.i(p + "embedding_length_per_layer_input") != PLE_DIM ||
+ #else
+     if (g.i(p + "block_count") != NL ||
+@@ -1634,8 +1659,9 @@
+ #else
+     ple_table = &g.t("per_layer_token_embd.weight");
+     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
++    // gfx906 Task E: the Q4_K_M quant ships the PLE table as Q5_0; the host gather (engine.cu embed_rows) dequantizes it too
++    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_Q5_0)
++        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 nor Q5_0 (the host's PLE rows read those)");
+     vocab = (int) tok_embd->ne[1];
+     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so they go to RAM, last (model_loaded)
+     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
+--- a/engine/tools/sfnx.cpp (Task C)
++++ b/engine/tools/sfnx.cpp (Task E-prep)
+@@ -113,7 +113,10 @@
+         else throw std::runtime_error("unknown argument " + k);
+     }
+     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
++    if (a.gguf.empty()) throw std::runtime_error("--native is required");
++    // gfx906 Task E: --mtp is optional (this GGUF has no blk.40 draft layer); without it the decode is --spec 0 (lookup drafts only)
++    if (a.mtp_dir.empty() && a.K != 0) throw std::runtime_error("without --mtp run --spec 0 (no draft layer to draft from)");
++    if (a.mtp_dir.empty() && a.batch > 1) throw std::runtime_error("without --mtp only --batch 1 (the batched decoder drafts from the draft layer)");
+     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+     return a;
+@@ -1148,7 +1151,7 @@
+         fnx::vram_step("zacetek");
+         m.emplace(a.gguf.c_str());
+         fnx::vram_step("model");
+-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
++        if (!a.mtp_dir.empty()) mtp.emplace(*m, a.mtp_dir, a.draft_vocab);   // gfx906 Task E: optional
+         fnx::vram_step("plast ugibanja");
+ #if FNX_Q35
+         if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
+@@ -1158,7 +1161,7 @@
+ #endif
+         e.emplace(*m, a.max_ctx, a.batch);
+         fnx::vram_step("pogon");
+-        e->mtp_attach(*mtp);
++        if (mtp) e->mtp_attach(*mtp);
+ #if FNX_Q35
+         if (d2) e->d2_attach(*d2);
+ #endif
+--- a/engine/src/session.cpp (Task C)
++++ b/engine/src/session.cpp (Task E-prep)
+@@ -167,7 +167,9 @@
+ 
+ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, std::shared_ptr<ConvCache> cache, int lane)
+     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
+-    if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
++    // gfx906 Task E: K = 0 (--spec 0) runs without the draft layer: lookup drafts only, else one row a window
++    if (K_ < 0 || K_ + 1 > MAXT || (K_ == 0 && e_.has_mtp())) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1) + " (0 only without a draft layer)");
++    if (K_ > 0 && !e_.has_mtp()) throw std::runtime_error("session: K > 0 needs the draft layer (--mtp); run --spec 0 without it");
+     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+     if (!cache_) throw std::runtime_error("session: no cache");
+ }
+@@ -853,7 +855,7 @@
+         }
+ #endif
+         mtp_d1 = -1, mtp_p1 = 0.0;
+-        if (!d2_have) {
++        if (!d2_have && K_ > 0) {
+             d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+             mtp_d1 = d1;
+             if (!e_.last_draft_cands.empty()) {
+@@ -929,6 +931,10 @@
+             }
+         }
+ #endif
++        if (K_ == 0) {   // gfx906 Task E: no draft layer and no lookup run: a window of the one row
++            drafts.clear(), qs.clear();
++            continue;
++        }
+         // the MTP chain: each draft from the draft layer's own row for the one before
+         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+         // chain cost prose ~0.9 ms a round)
+--- a/engine/src/engine.hpp (Task C)
++++ b/engine/src/engine.hpp (Task E-prep)
+@@ -98,6 +98,7 @@
+     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
+     // from the VRAM left after the draft layer's weights are already on the cards
+     void mtp_attach(const Mtp& mtp);
++    bool has_mtp() const { return mtp_ != nullptr; }   // gfx906 Task E: the draft layer is optional (GGUF without blk.40)
+     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
+     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
+     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's
+--- a/engine/src/gfx906/gfx906_compat.h (Task C)
++++ b/engine/src/gfx906/gfx906_compat.h (Task E-prep)
+@@ -12,21 +12,57 @@
+ #define FNX_GFX906 1
+ #endif
+ 
++// ---------------------------------------------------------------- logical cards -> physical devices (Task E, single MI50)
++// The engine is built for FNX_NCARD (2) logical cards and addresses them as devices 0..NCARD-1. With fewer physical devices
++// visible (one MI50), logical card c runs on physical device c % ndev. The CURRENT LOGICAL card is kept per thread, so the
++// engine's per-card caches keyed by cudaGetDevice (hc grid, IQ tables, smem flags, owned releases) stay per logical card.
++// With ndev >= NCARD every mapping is the identity. Only the cuda* spellings are mapped: direct hip* calls (hip/peer.h,
++// hip/rccl.h: FNX_PEER / FNX_PF_RCCL, which must be 0 on one card) see physical ids.
++inline int fnx_phys_ndev() {
++    static const int n = [] { int k = 0; if (hipGetDeviceCount(&k) != hipSuccess || k < 1) k = 1; return k; }();
++    return n;
++}
++inline int fnx_phys_dev(int d) { return d < 0 ? d : d % fnx_phys_ndev(); }
++inline int& fnx_logical_dev() { static thread_local int d = 0; return d; }
++inline hipError_t fnx_set_device(int d) {
++    const hipError_t e = hipSetDevice(fnx_phys_dev(d));
++    if (e == hipSuccess) fnx_logical_dev() = d;
++    return e;
++}
++inline hipError_t fnx_get_device(int* d) {
++    int p = 0;
++    const hipError_t e = hipGetDevice(&p);
++    if (e != hipSuccess) return e;
++    *d = fnx_phys_dev(fnx_logical_dev()) == p ? fnx_logical_dev() : p;   // a direct hipSetDevice elsewhere: the physical id
++    return hipSuccess;
++}
++inline hipError_t fnx_get_device_properties(hipDeviceProp_t* prop, int d) { return hipGetDeviceProperties(prop, fnx_phys_dev(d)); }
++inline hipError_t fnx_device_get_attribute(int* v, hipDeviceAttribute_t a, int d) { return hipDeviceGetAttribute(v, a, fnx_phys_dev(d)); }
++inline hipError_t fnx_device_get_pci_bus_id(char* buf, int len, int d) { return hipDeviceGetPCIBusId(buf, len, fnx_phys_dev(d)); }
++inline hipError_t fnx_device_can_access_peer(int* can, int d, int peer) {
++    if (fnx_phys_dev(d) == fnx_phys_dev(peer)) { *can = 0; return hipSuccess; }   // one device: no peer path (host exchange)
++    return hipDeviceCanAccessPeer(can, fnx_phys_dev(d), fnx_phys_dev(peer));
++}
++inline hipError_t fnx_device_enable_peer_access(int peer, unsigned flags) { return hipDeviceEnablePeerAccess(fnx_phys_dev(peer), flags); }
++inline hipError_t fnx_memcpy_peer_async(void* dst, int dd, const void* src, int sd, size_t n, hipStream_t s) {
++    return hipMemcpyPeerAsync(dst, fnx_phys_dev(dd), src, fnx_phys_dev(sd), n, s);
++}
++
+ // ---------------------------------------------------------------- cuda* -> hip* (runtime API)
+ #define cudaError_t hipError_t
+ #define cudaSuccess hipSuccess
+ #define cudaErrorNotReady hipErrorNotReady
+ #define cudaGetErrorString hipGetErrorString
+ #define cudaGetLastError hipGetLastError
+-#define cudaSetDevice hipSetDevice
+-#define cudaGetDevice hipGetDevice
++#define cudaSetDevice fnx_set_device
++#define cudaGetDevice fnx_get_device
+ #define cudaGetDeviceCount hipGetDeviceCount
+ #define cudaDeviceProp hipDeviceProp_t
+-#define cudaGetDeviceProperties hipGetDeviceProperties
++#define cudaGetDeviceProperties fnx_get_device_properties
+ #define cudaDeviceSynchronize hipDeviceSynchronize
+-#define cudaDeviceGetAttribute hipDeviceGetAttribute
++#define cudaDeviceGetAttribute fnx_device_get_attribute
+ #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
+-#define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
++#define cudaDeviceCanAccessPeer fnx_device_can_access_peer
+ #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
+ #define cudaMemGetInfo hipMemGetInfo
+ // streams / events / graphs
+@@ -97,8 +133,8 @@
+ #define cudaHostRegister hipHostRegister
+ #define cudaHostRegisterMapped hipHostRegisterMapped
+ #define cudaHostRegisterPortable hipHostRegisterPortable
+-#define cudaMemcpyPeerAsync hipMemcpyPeerAsync
+-#define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
++#define cudaMemcpyPeerAsync fnx_memcpy_peer_async
++#define cudaDeviceEnablePeerAccess fnx_device_enable_peer_access
+ #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+ #define cudaErrorPeerAccessUnsupported hipErrorPeerAccessUnsupported
+ #define cudaGraphGetNodes hipGraphGetNodes
+@@ -174,3 +210,5 @@
+ #define __dp4a fnx_dp4a_vmad
+ // ggml's own name (vecdotq.cuh in ggml-cuda/common.cuh): the same instruction
+ __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) { return __builtin_amdgcn_sdot4(a, b, c, false); }
++// Task E: cudaDeviceGetPCIBusId through the logical->physical map (fnx_hip.h leaves it to us under FNX_GFX906)
++#define cudaDeviceGetPCIBusId fnx_device_get_pci_bus_id
+--- a/engine/src/hip/fnx_hip.h (Task C)
++++ b/engine/src/hip/fnx_hip.h (Task E-prep)
+@@ -4,7 +4,9 @@
+ #include <hip/hip_runtime.h>
+ #include <cuda_runtime.h>   // the tree's shim (include/strata/hip_compat): its names are redefined below, so it must come first
+ 
++#if !FNX_GFX906   // gfx906: gfx906_compat.h maps it through the logical->physical card map
+ #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++#endif
+ #define cudaPointerAttributes hipPointerAttribute_t
+ #define cudaPointerGetAttributes hipPointerGetAttributes
+ #define cudaGetErrorName hipGetErrorName
