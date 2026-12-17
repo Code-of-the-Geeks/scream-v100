@@ -939,6 +939,14 @@ struct Engine {
     int nc = 2;            // the cards
     std::vector<Card> k;   // card c on CUDA ordinal c of the visible ones
     topo::Topo legs;       // which legs go card to card (Q4E_XCHG; setup_exchange)
+    // the topology the graphs were captured for: their kernels hold the exchange's pointers by value, so setup_exchange runs once,
+    // before the first capture, and every capture checks the cards and legs are still the ones of the graphs before it
+    topo::Topo cap_legs;
+    bool captured = false;
+    void graph_topo() {
+        if (!captured) cap_legs = legs, captured = true;
+        else if (!cap_legs.same(legs)) throw std::runtime_error("q4e: the exchange's cards or legs differ from the captured graphs'");
+    }
     const GTensor* tok_embd;
     const GTensor* ple_tab;
     const uint8_t *tok_data = nullptr, *ple_data = nullptr;   // the two tables' bytes (own memory, or the mapping)
@@ -1020,8 +1028,7 @@ struct Engine {
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
         // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold)
         const char* fv = std::getenv("Q4E_FOLD");
-        // (two cards: the host's draft merges after the fold read cards 0 and 1)
-        if (fold_legs && nc == 2 && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
+        if (fold_legs && tok_own && use_graph && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -1183,6 +1190,7 @@ struct Engine {
     // pair over NVLink: 8-byte words, the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); every other leg goes through
     // page-locked host memory (the same bits)
     void setup_exchange() {
+        if (captured) throw std::runtime_error("q4e: setup_exchange after a capture (the graphs hold the exchange's pointers)");
         const size_t sb = (size_t) XR * TMAX * N * 4;   // a window's partials (the single-token kernels use the first N of a slot)
         const size_t s8 = (size_t) XR * TMAX * N * 8;   // its 8-byte words
         std::string err;
@@ -2790,6 +2798,7 @@ struct Engine {
     // drafter, the MTP layer's; the indexer's selection always in (a slot may be past QSA_LONG)
     void capture_multi() {
         Acc acc{t_cap, n_cap};
+        graph_topo();
         for (int m = 0; m < 2; ++m) {
             if (m && !k[0].dout.d) break;   // no drafter
             for (int T = 1; T <= TS; ++T) {
@@ -2955,15 +2964,14 @@ struct Engine {
     }
     // row t's draft from the MTP layer's argmax halves (h_mam), its probability over the draft vocabulary in p
     int draft_of(int t, float& p) const {
-        const float v0 = k[0].h_mam[3 * t], v1 = k[1].h_mam[3 * t];
-        int i0, i1;
-        std::memcpy(&i0, &k[0].h_mam[3 * t + 1], 4);
-        std::memcpy(&i1, &k[1].h_mam[3 * t + 1], 4);
-        const float m = std::max(v0, v1);   // 1 / sum_c S_c exp(v_c - max)
-        p = 1.f / (k[0].h_mam[3 * t + 2] * std::exp(v0 - m) + k[1].h_mam[3 * t + 2] * std::exp(v1 - m));
-        return v1 > v0 ? k[1].dids[i1] : k[0].dids[i0];
+        const float* mam[NCMAX];
+        for (int c = 0; c < nc; ++c) mam[c] = k[(size_t) c].h_mam;
+        const Draft d = draft_merge(nc, mam, t);   // the best card's draft, 1 / sum_c S_c exp(v_c - max) in card order
+        p = d.p;
+        return k[(size_t) d.card].dids[d.idx];
     }
     void capture_win() {
+        graph_topo();
         for (int lg = 0; lg < 2; ++lg)
             for (int T = 0; T <= TS; ++T) {
                 s_T = T;
@@ -3088,13 +3096,7 @@ struct Engine {
             for (int t = 0; t < T; ++t) {
                 if (std::any_of(k.begin(), k.end(), [&](const Card& kc) { return kc.h_ftok[t] != next[t]; }))
                     throw std::runtime_error("q4e: the fold's token of row " + std::to_string(t) + " is not the window's");
-                const float v0 = k[0].h_mam[3 * t], v1 = k[1].h_mam[3 * t];
-                int i0, i1;
-                std::memcpy(&i0, &k[0].h_mam[3 * t + 1], 4);
-                std::memcpy(&i1, &k[1].h_mam[3 * t + 1], 4);
-                fold_md[t] = v1 > v0 ? k[1].dids[i1] : k[0].dids[i0];
-                const float m = std::max(v0, v1);
-                mprob[t] = 1.f / (k[0].h_mam[3 * t + 2] * std::exp(v0 - m) + k[1].h_mam[3 * t + 2] * std::exp(v1 - m));
+                fold_md[t] = draft_of(t, mprob[t]);
             }
         }
     }
@@ -3132,6 +3134,7 @@ struct Engine {
         k_w_argmax_p<<<tg(), 1024, 0, kc.st>>>(kc.m_logits, kc.nd, kc.nd, kc.m_am, kc.d_T);
     }
     void capture_mtp() {
+        graph_topo();
         for (int lg = 0; lg < 2; ++lg)
             for (int T = 0; T <= TS; ++T) {
                 s_T = T;
@@ -3207,16 +3210,7 @@ struct Engine {
             CK(cudaStreamSynchronize(kc.st));
         }
         mprob.resize(TMAX);
-        for (int t = 0; t < T; ++t) {
-            const float v0 = k[0].h_mam[3 * t], v1 = k[1].h_mam[3 * t];
-            int i0, i1;
-            std::memcpy(&i0, &k[0].h_mam[3 * t + 1], 4);
-            std::memcpy(&i1, &k[1].h_mam[3 * t + 1], 4);
-            draft[t] = v1 > v0 ? k[1].dids[i1] : k[0].dids[i0];
-            // the draft's probability over the draft vocabulary: 1 / sum_c S_c exp(v_c - max)
-            const float m = std::max(v0, v1);
-            mprob[t] = 1.f / (k[0].h_mam[3 * t + 2] * std::exp(v0 - m) + k[1].h_mam[3 * t + 2] * std::exp(v1 - m));
-        }
+        for (int t = 0; t < T; ++t) draft[t] = draft_of(t, mprob[t]);   // and the draft's probability over the draft vocabulary
     }
     // device copies of residual rows on both cards (src, dst: [row][D] buffers)
     void copy_rows(float* Card::*dst, int d0, float* Card::*src, int s0, int n) {
@@ -3227,6 +3221,7 @@ struct Engine {
     }
 
     void capture() {
+        graph_topo();
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             cudaGraph_t gr;
