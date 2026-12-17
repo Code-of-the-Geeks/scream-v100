@@ -168,4 +168,19 @@ missed it (cmdline shows the ~/.local/bin/claude symlink, not the versions/ path
 found its deliverable name taken. Claude contained it by writing `NWAY-AUDIT.session-b.md` beside
 `NWAY-AUDIT.md` — the two independently reached the same conclusions (corroboration). Lesson recorded:
 pgrep/pkill patterns must match how the process ACTUALLY appears in cmdline, and echo text inside the same
-command can self-match pkill patterns (bracket-trick covers the pattern string only, not other literals).
+command can self-match pkill patterns (bracket-trick covers the pattern string only, not other literals).17 Dec 2026 — fork/main merged into nway-exchange. `fork/main` (`a739b6b`; the 28 ops
+commits since `bdb2f60`: the V100/gfx906 repo restructure, `docs/UPSTREAM-README.md`,
+`docs/gfx906/*` + `patches/gfx906/*`, the Makefiles, `tools/v100/*`) merged in. Two
+conflicts resolved: README.md — main's spec-sheet structure kept and the branch's four
+q4e engine highlights transplanted verbatim into a new "q4e engine highlights" section
+before Quick start; every docs/Q4E.md anchor those bullets link to verified present
+(lines 98, 289, 465); the branch's feature-list/Limits/News edits were not transplanted
+(main removed those sections; the facts live in docs/Q4E.md and a pointer line keeps
+them discoverable). engine-q4e/build.sh — the branch version taken: `${ARCH:-sm_70}`
++ the Titan sm_61 path + the NVML header check + `-ldl`; main's single line (sm_60 ->
+hardcoded sm_70) is subsumed. q4e_win.cuh auto-merged clean: main's `Q4E_GFX906`
+guard in `k_l2` sits correctly; the macro is undefined on the sm_70 builds
+(evaluates 0, the PTX prefetch path stands) and defined by the gfx906 HIP command
+(`-DQ4E_GFX906=1`, docs/gfx906/PORTMAP.md). Merge gates (build, suites, mutation
+15/15, mock+protocol, phase-A spot identity) and their results:
+MERGE-forkmain-REPORT.md.
