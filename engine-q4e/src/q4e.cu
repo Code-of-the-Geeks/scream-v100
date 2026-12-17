@@ -111,6 +111,37 @@ std::vector<uint8_t> take_cols(const GTensor& t, const std::vector<std::pair<int
     return out;
 }
 
+// take_rows / take_cols with zero ranges: a range of first -1 gives n rows (columns of every row) of zero bytes (zero values in
+// every block type: a scale of 0), the kernels' slots without a head of this card
+std::vector<uint8_t> take_rows_z(const GTensor& t, const std::vector<std::pair<int, int>>& ranges) {
+    std::vector<uint8_t> out;
+    for (auto [r0, n] : ranges) {
+        if (r0 < 0) {
+            out.insert(out.end(), (size_t) n * t.row_bytes(), (uint8_t) 0);
+            continue;
+        }
+        const std::vector<uint8_t> b = take_rows(t, {{r0, n}});
+        out.insert(out.end(), b.begin(), b.end());
+    }
+    return out;
+}
+std::vector<uint8_t> take_cols_z(const GTensor& t, const std::vector<std::pair<int, int>>& ranges) {
+    const size_t rb = t.row_bytes();
+    const GTypeInfo ti = gtype_info(t.type);
+    std::vector<uint8_t> out;
+    for (int64_t r = 0; r < t.ne[1]; ++r)
+        for (auto [c0, n] : ranges) {
+            if (n % ti.block || (c0 >= 0 && c0 % ti.block)) throw std::runtime_error("take_cols_z: " + t.name + ": not whole blocks");
+            if (c0 < 0) {
+                out.insert(out.end(), (size_t) (n / ti.block) * ti.bytes, (uint8_t) 0);
+                continue;
+            }
+            const uint8_t* p = t.data + (size_t) r * rb + (size_t) (c0 / ti.block) * ti.bytes;
+            out.insert(out.end(), p, p + (size_t) (n / ti.block) * ti.bytes);
+        }
+    return out;
+}
+
 uint8_t* upload(const void* p, size_t n) {
     uint8_t* d;
     CK(cudaMalloc(&d, n ? n : 1));
@@ -288,6 +319,12 @@ struct Layer {
     float *q_norm = nullptr, *k_norm = nullptr;
     __half *Kc = nullptr, *Vc = nullptr;   // Engine::alloc_kv: every position, or a cache of blocks (kt: host memory, the slots)
     KvTier kt;
+    // the KV head of this K/V (shard::kv_groups: a group a KV head, its query slots in wqkv / wo). kv2: the card's second KV head's
+    // group (three cards: both KV heads on every card), its own wqkv, wo, K / V and kt, the indexer's keys and selection this
+    // layer's (kvg: such a second group). live: the group has query heads of this card (else only its K / V is kept)
+    int kvh = 0;
+    bool kvg = false, live = true;
+    struct Layer* kv2 = nullptr;
     // QSA's indexer: q 512 and k 128 rows (BF16 as F32), its norms; the raw keys a position (mapped host memory) and the pooled keys
     // a block
     Mat idx_q, idx_k;
@@ -523,9 +560,21 @@ __half* hmapped(size_t n) {
 
 std::string blk(int il, const char* name) { return "blk." + std::to_string(il) + "." + name; }
 
+// the model's shapes the shard map is made from (src/q4e_shard.hpp)
+inline const shard::Model& q4e_model() {
+    static const shard::Model m = [] {
+        shard::Model sh;
+        sh.nexp = NEXP, sh.ff = FF, sh.ff_sh = FF, sh.nqh = NQH, sh.nkvh = 2, sh.hd = HD, sh.nkh = NKH, sh.nvh = NVH, sh.hs = HS;
+        sh.vocab = VOCAB, sh.nidx = IDX_H;
+        return sh;
+    }();
+    return m;
+}
+
 // one layer's weights for card k (il = NL: the MTP layer, blk.40)
-void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<int>& vh, const std::vector<int>& kh) {
+void load_layer(Card& k, const GgufMin& g, Layer& L, int il) {
     const shard::CardMap& sm = k.sm;
+    const shard::Model& shm = q4e_model();
     L.attn = (il + 1) % 4 == 0 || il == NL;   // the MTP layer (blk.40) is attention
     L.hca_norm = upload_f(f32_of(g.t(blk(il, "hc_attn_norm.weight"))));
     L.hcf_norm = upload_f(f32_of(g.t(blk(il, "hc_ffn_norm.weight"))));
@@ -534,52 +583,59 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
     L.hcf_di = mat_all(g.t(blk(il, "hc_ffn_down_inject.weight")));
     L.hcf_up = mat_all(g.t(blk(il, "hc_ffn_up.weight")));
     if (!L.attn) {
+        // this card's heads in the kernels' slots (shard::gdn_kslots / gdn_vslots: 8 key and 16 value heads a card; the slots past
+        // its heads get zero rows, so their outputs and ssm_out's columns for them are zero)
         const GTensor& w = g.t(blk(il, "attn_qkv_gate.weight"));   // rows: q 2048 | k 2048 | v 4096 | z 4096
-        std::vector<std::pair<int, int>> r;
-        for (int h : kh) r.push_back({h * HS, HS});
-        for (int h : kh) r.push_back({NKH * HS + h * HS, HS});
-        for (int h : vh) r.push_back({2 * NKH * HS + h * HS, HS});
-        for (int h : vh) r.push_back({2 * NKH * HS + NVH * HS + h * HS, HS});
         const GTensor& ba = g.t(blk(il, "ssm_beta_alpha.weight"));   // rows: beta 32 | alpha 32
-        std::vector<std::pair<int, int>> rb;
-        for (int h : vh) rb.push_back({h, 1});
-        for (int h : vh) rb.push_back({NVH + h, 1});
-        std::vector<uint8_t> both = take_rows(w, r), bab = take_rows(ba, rb);
+        std::vector<uint8_t> both = take_rows_z(w, shard::gdn_qkvz_rows(sm, shm)), bab = take_rows_z(ba, shard::gdn_ba_rows(sm, shm));
         if (w.type != ba.type) throw std::runtime_error("qkv_gate and beta_alpha of different types");
         both.insert(both.end(), bab.begin(), bab.end());
         L.qkvzba = mat(w, both, N);
         // conv weights [8192 channels][4] -> this card's q | k | v channels
         const std::vector<float> cw = f32_of(g.t(blk(il, "ssm_conv1d.weight")));
         std::vector<float> cl;
-        auto addch = [&](int ch0) { cl.insert(cl.end(), cw.begin() + 4 * ch0, cw.begin() + 4 * (ch0 + HS)); };
-        for (int h : kh) addch(h * HS);
-        for (int h : kh) addch(NKH * HS + h * HS);
-        for (int h : vh) addch(2 * NKH * HS + h * HS);
+        for (int ch0 : shard::gdn_conv_ch(sm, shm)) {
+            if (ch0 < 0) cl.insert(cl.end(), (size_t) 4 * HS, 0.f);
+            else cl.insert(cl.end(), cw.begin() + 4 * ch0, cw.begin() + 4 * (ch0 + HS));
+        }
         L.conv_w = upload_f(cl);
         const std::vector<float> dt = f32_of(g.t(blk(il, "ssm_dt.bias"))), sa = f32_of(g.t(blk(il, "ssm_a")));
         std::vector<float> dl, al;
-        for (int h : vh) dl.push_back(dt[h]), al.push_back(sa[h]);
+        for (int h : shard::gdn_vslots(sm, shm)) dl.push_back(h < 0 ? 0.f : dt[h]), al.push_back(h < 0 ? 0.f : sa[h]);
         L.dt_bias = upload_f(dl);
         L.ssm_a = upload_f(al);
         L.ssm_norm = upload_f(f32_of(g.t(blk(il, "ssm_norm.weight"))));
-        const GTensor& so = g.t(blk(il, "ssm_out.weight"));   // [4096 in] -> 2048 out: this card's heads' columns
-        std::vector<std::pair<int, int>> cr;
-        for (int h : vh) cr.push_back({h * HS, HS});
-        L.ssm_out = mat(so, take_cols(so, cr), (int) vh.size() * HS);
+        const GTensor& so = g.t(blk(il, "ssm_out.weight"));   // [4096 in] -> 2048 out: this card's value slots' columns
+        const shard::Ranges cr = shard::gdn_out_cols(sm, shm);
+        L.ssm_out = mat(so, take_cols_z(so, cr), (int) cr.size() * HS);
         L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
         L.S = dalloc((size_t) 16 * HS * HS);
         L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
         L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
     } else {
+        // a group a KV head (shard::kv_groups): wqkv = its 8 query slots' [q | gate] rows (512 a head; zero rows for a slot without
+        // a query head of this card), then the KV head's k and v rows; wo = attn_output's columns of the same slots. The first group
+        // is this Layer, a second one (three cards) Layer::kv2
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
         const GTensor& wk = g.t(blk(il, "attn_k.weight"));
         const GTensor& wv = g.t(blk(il, "attn_v.weight"));
-        std::vector<uint8_t> qkv = take_rows(wq, {sm.qh.pr(2 * HD)}), kb = take_rows(wk, {sm.kvh.pr(HD)}), vb = take_rows(wv, {sm.kvh.pr(HD)});
-        qkv.insert(qkv.end(), kb.begin(), kb.end());
-        qkv.insert(qkv.end(), vb.begin(), vb.end());
-        L.wqkv = mat(wq, qkv, N);
         const GTensor& wo = g.t(blk(il, "attn_output.weight"));
-        L.wo = mat(wo, take_cols(wo, {sm.qh.pr(HD)}), sm.qh.n * HD);
+        const std::vector<int> grp = shard::kv_groups(sm);
+        auto qkv_of = [&](int kv) {
+            std::vector<uint8_t> qkv = take_rows_z(wq, shard::attn_q_rows(sm, shm, kv)), kb = take_rows(wk, {{kv * HD, HD}}),
+                                 vb = take_rows(wv, {{kv * HD, HD}});
+            qkv.insert(qkv.end(), kb.begin(), kb.end());
+            qkv.insert(qkv.end(), vb.begin(), vb.end());
+            return qkv;
+        };
+        auto wo_of = [&](int kv) {
+            const shard::Ranges oc = shard::attn_o_cols(sm, shm, kv);
+            return mat(wo, take_cols_z(wo, oc), (int) oc.size() * HD);
+        };
+        L.wqkv = mat(wq, qkv_of(grp[0]), N);
+        L.wo = wo_of(grp[0]);
+        L.kvh = grp[0];
+        L.live = shard::live(shard::attn_qslots(sm, shm, grp[0]));
         L.q_norm = upload_f(f32_of(g.t(blk(il, "attn_q_norm.weight"))));
         L.k_norm = upload_f(f32_of(g.t(blk(il, "attn_k_norm.weight"))));
         if (g.find(blk(il, "indexer.q_proj.weight"))) {
@@ -610,6 +666,16 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
             }
             L.idx_qn = upload_f(f32_of(g.t(blk(il, "indexer.q_norm.weight"))));
             L.idx_kn = upload_f(f32_of(g.t(blk(il, "indexer.k_norm.weight"))));
+        }
+        if (grp.size() > 1) {   // the second KV head's group: the norms and the indexer this layer's (the engine's lifetime)
+            Layer* G = new Layer(L);
+            G->kv2 = nullptr;
+            G->kvg = true;
+            G->kvh = grp[1];
+            G->wqkv = mat(wq, qkv_of(grp[1]), N);
+            G->wo = wo_of(grp[1]);
+            G->live = shard::live(shard::attn_qslots(sm, shm, grp[1]));
+            L.kv2 = G;
         }
     }
     if (g.find(blk(il, "ple_key.weight"))) {
@@ -773,15 +839,13 @@ void load_card(Card& k, const GgufMin& g) {
     CK(cudaEventCreateWithFlags(&k.evj4, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&k.evj5, cudaEventDisableTiming));
     k.L.resize(NL);
-    // this card's GDN heads: value heads (global) and key heads
-    const std::vector<int> vh = shard::gdn_vh(k.sm, NKH), kh = shard::gdn_kh(k.sm);
     for (int il = 0; il < NL; ++il) {
-        load_layer(k, g, k.L[il], il, vh, kh);
+        load_layer(k, g, k.L[il], il);
         if (k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
     }
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
     g_dense_q8 = true;
-    load_layer(k, g, k.mtp, NL, vh, kh);
+    load_layer(k, g, k.mtp, NL);
     {
         auto f = [&](const char* nm) { return blk(NL, nm); };
         const GTensor& eh = g.t(f("nextn.eh_proj.weight"));   // [4096 in] -> 2048
@@ -1001,10 +1065,8 @@ struct Engine {
         k.resize((size_t) nc);
         {
             std::string se;
-            shard::Model sh;
-            sh.nexp = NEXP, sh.ff = FF, sh.ff_sh = FF, sh.nqh = NQH, sh.nkvh = 2, sh.hd = HD, sh.nkh = NKH, sh.nvh = NVH, sh.hs = HS;
-            sh.vocab = VOCAB, sh.nidx = IDX_H;
-            if (!shard::make(sh, nc, smap, se)) throw std::runtime_error("q4e: " + se);
+            if (!shard::make(q4e_model(), nc, smap, se)) throw std::runtime_error("q4e: " + se);
+            if (const std::string sg = shard::slot_gate(smap, q4e_model()); !sg.empty()) throw std::runtime_error(sg);
         }
         tok_embd = &g.t("token_embd.weight");
         ple_tab = &g.t("per_layer_token_embd.weight");
@@ -1089,8 +1151,10 @@ struct Engine {
             fr = std::min(fr, f);
         }
         int na = 0, ni = 0;
-        for (Layer* L : layers_with_attn(k[0])) na += 1, ni += L->idx_k.d != nullptr;
+        for (Layer* L : layers_with_attn(k[0])) na += 1, ni += L->idx_k.d != nullptr && !L->kvg;
         const size_t pool0 = (size_t) (MAXPOS / 4) * IDX_D * 2 * ni;
+        // K and V (f16) of one KV head a K/V layer (a second group, Layer::kv2, is a K/V layer of its own: three cards keep both KV
+        // heads, twice the bytes a position)
         const size_t per = (size_t) 2 * HD * 2 * na;
         // the extra slots' room (Engine::slot_bytes, with 48 MB for the recurrent states); fewer slots when the cache would be smaller
         // than Q4E_KV_MIN_CACHE positions (65536) with them
@@ -1125,9 +1189,10 @@ struct Engine {
             for (Layer* L : layers_with_attn(kc)) {
                 L->Kc = halloc((size_t) kv_cache * HD);
                 L->Vc = halloc((size_t) kv_cache * HD);
-                if (L->idx_k.d) {
+                if (L->idx_k.d && !L->kvg) {
                     L->Kraw = hmapped((size_t) MAXPOS * IDX_D);
                     L->Kpool = halloc((size_t) (MAXPOS / 4) * IDX_D);
+                    if (L->kv2) L->kv2->Kraw = L->Kraw, L->kv2->Kpool = L->Kpool;   // the indexer's keys: one set a layer
                 }
                 if (!kv_tier) continue;
                 KvTier& t = L->kt;
@@ -1207,11 +1272,15 @@ struct Engine {
         }();
         return v;
     }
+    // every K/V layer: the attention layers and the MTP layer, each followed by its second KV head's group (Layer::kv2)
     static std::vector<Layer*> layers_with_attn(Card& kc) {
         std::vector<Layer*> v;
-        for (auto& L : kc.L)
+        for (auto& L : kc.L) {
             if (L.attn) v.push_back(&L);
+            if (L.kv2) v.push_back(L.kv2);
+        }
         if (kc.mtp.attn) v.push_back(&kc.mtp);
+        if (kc.mtp.kv2) v.push_back(kc.mtp.kv2);
         return v;
     }
     // the exchange's places (q4e_topo.hpp): Q4E_XCHG names the legs that go card to card (the owner's setting a deployment; 5 Dec, the
@@ -1544,6 +1613,14 @@ struct Engine {
                 k_attn_prep<<<9, 256, 0, kc.st>>>(kc.qf, L.q_norm, L.k_norm, L.Kc, L.Vc, kc.d_pos, ROPE_BASE, EPS);
                 k_attn_dec2<<<8, 256, 0, kc.st>>>(kc.qf, L.Kc, L.Vc, kc.d_pos, DENSE_MAX, 1.f / 16.f, kc.att_sc, kc.att);
                 mv(kc, L.wo, kc.att, kc.part);
+                if (const Layer* G = L.kv2) {   // the second KV head's group: its K / V, its heads' attention and output added
+                    mv(kc, G->wqkv, kc.mixed, kc.qf);
+                    k_attn_prep<<<9, 256, 0, kc.st>>>(kc.qf, G->q_norm, G->k_norm, G->Kc, G->Vc, kc.d_pos, ROPE_BASE, EPS);
+                    if (G->live) {
+                        k_attn_dec2<<<8, 256, 0, kc.st>>>(kc.qf, G->Kc, G->Vc, kc.d_pos, DENSE_MAX, 1.f / 16.f, kc.att_sc, kc.att);
+                        mv(kc, G->wo, kc.att, kc.part, 1.f, true);
+                    }
+                }
                 mark(kc, "attn");
             }
             exchange(kc);
@@ -1899,6 +1976,42 @@ struct Engine {
         if (!skip("combine")) k_w_combine<<<dim3(D / 256, tg()), 256, 0, kc.st>>>(kc.w_res, kc.w_full, kc.w_li, kc.w_sqp, kc.d_T);
     }
     static inline bool s_cb = false;   // the exchange left its combine to the next mixer (k_hcA / k_hcB <CB>)
+    // a window's second KV head's group (three cards: Layer::kv2) after the first group's output: its q k v projection, its K / V
+    // at the window's positions (two tiers: its blocks' slots first), and when the card has query heads in it their attention over
+    // the layer's selection (sel: QSA's lists, made by the first group's indexer) and their output added to w_part
+    static void w_attn_kv2(const Card& kc, const Layer& G, bool sel) {
+        bq8(kc, G.wqkv, kc.w_mixed, N, kc.w_qkv, 4608);
+        if (G.kt.bt) k_kv_claim<<<1, 32, 0, kc.st>>>(G.Kc, G.Vc, G.kt, kc.d_pos, kc.d_T);
+        k_w_attn_prep<<<dim3(9, tg()), 256, 0, kc.st>>>(kc.w_qkv, G.q_norm, G.k_norm, G.Kc, G.Vc, kc.d_pos, ROPE_BASE, EPS, kc.d_T, G.kt);
+        if (!G.live) return;
+        if (off("attn3")) {
+            k_w_attn<<<dim3(8, TMAX), 256, 0, kc.st>>>(kc.w_qkv, G.Kc, G.Vc, kc.d_pos, DENSE_MAX, 1.f / 16.f, kc.w_sc, kc.w_att, kc.d_T);
+        } else {
+            KvTier akt = G.kt;
+            if (on("kvrows") && sel && G.kt.bt && kv_first()) akt.rl = kc.w_rl;
+            auto fill = [&] {
+                if (!G.kt.bt || !sel) return;
+                k_kv_fill<<<1, 1024, 0, kc.st>>>(G.Kc, G.Vc, akt, kc.w_pl, kc.w_pln, QSA_PL, kc.d_T, kv_fill_max());
+                if (G.kt.fl) k_kv_copy<<<32, 256, 0, kc.st>>>(G.Kc, G.Vc, G.kt);
+            };
+            if (kv_first()) fill();
+            const int gt = s_T ? s_T : TMAX;
+            if (on("a3p") && att_kh())
+                k_w_attn3p<false><<<dim3(ATT_G, gt), 256, 0, kc.st>>>(kc.w_qkv, G.Kc, G.Vc, kc.d_pos, sel ? kc.w_pl : nullptr, sel ? kc.w_pln : nullptr,
+                                                                    QSA_PL, 1.f / 16.f, kc.w_apart, kc.d_T, akt);
+            else
+                w_attn3(dim3(ATT_G, gt), kc.st, kc.w_qkv, G.Kc, G.Vc, kc.d_pos, sel ? kc.w_pl : nullptr, sel ? kc.w_pln : nullptr, QSA_PL, 1.f / 16.f,
+                        kc.w_apart, kc.d_T, akt);
+            if (off("a3cs"))
+                k_w_attn3c<false, false><<<dim3(8, gt), 256, 0, kc.st>>>(kc.w_apart, ATT_G, kc.d_pos, sel ? kc.w_pl : nullptr, sel ? kc.w_pln : nullptr,
+                                                                       kc.w_qkv, kc.w_att, kc.d_T);
+            else
+                k_w_attn3c<<<dim3(8, gt), 256, 0, kc.st>>>(kc.w_apart, ATT_G, kc.d_pos, sel ? kc.w_pl : nullptr, sel ? kc.w_pln : nullptr, kc.w_qkv,
+                                                         kc.w_att, kc.d_T);
+            if (!kv_first()) fill();
+        }
+        bq8(kc, G.wo, kc.w_att, 2048, kc.w_part, N, 1.f, 1);
+    }
     // k_hcA + k_hcB (blocks of 32 warps) on tokens t0 .. t0 + TT - 1 of the window: their sums are every token's own, so a window cut
     // in parts gives the same bits
     template <int TT>
@@ -2401,6 +2514,7 @@ struct Engine {
                 }
                 bq8(kc, L.wo, kc.w_att, 2048, kc.w_part, N);
                 if (iside && !sel) CK(cudaStreamWaitEvent(kc.st, kc.evj3, 0));
+                if (L.kv2 && !skip("attn")) w_attn_kv2(kc, *L.kv2, sel);
                 mark(kc, "w_attn");
             }
             w_exchange_combine(kc, &L.hcf_di, true);   // the MoE half starts with its mixer
@@ -2603,6 +2717,10 @@ struct Engine {
     // n slots, the extra ones with K/V for ctx positions (slot 0: the Layer fields, the two tiers' when K/V has them; the others on
     // the cards)
     void setup_slots(int n, int ctx) {
+        // the slots' tables hold one K / V a layer: a second KV head's group (three cards) has slot 0 only
+        if (n > 1 && smap.kv == shard::REPLICATE)
+            throw std::runtime_error("q4e: conversation slots (--batch / Q4E_SLOTS above 1) on " + std::to_string(nc) +
+                                     " cards are not in this build (both KV heads a card): one conversation at a time");
         nslot = std::max(1, std::min(n, TMAX)), slot_ctx = std::min(ctx, MAXPOS) / 256 * 256;
         shist.assign(nslot, {});
         for (auto& kc : k) {
@@ -2762,6 +2880,7 @@ struct Engine {
         };
         for (size_t l = 0; l < kc.L.size(); ++l) {
             kv(S.Kc[l], S.Vc[l], s == 0 ? kc.L[l].kt : none);
+            if (s == 0 && kc.L[l].kv2) kv(kc.L[l].kv2->Kc, kc.L[l].kv2->Vc, kc.L[l].kv2->kt);   // the second KV head's (slot 0 only)
             if (S.Kraw[l]) f((void*) S.Kraw[l], (size_t) npos * IDX_D * 2, false, true);
             if (S.Kpool[l]) f((void*) S.Kpool[l], (size_t) (npos / 4) * IDX_D * 2, false, false);
             if (S.S[l]) f((void*) S.S[l], (size_t) 16 * HS * HS * 4, true, false);
@@ -2769,6 +2888,7 @@ struct Engine {
             if (S.ple[l]) f((void*) S.ple[l], (size_t) 9 * D * 4, true, false);
         }
         kv(S.mKc, S.mVc, s == 0 ? kc.mtp.kt : none);
+        if (s == 0 && kc.mtp.kv2) kv(kc.mtp.kv2->Kc, kc.mtp.kv2->Vc, kc.mtp.kv2->kt);
         if (S.mKraw) f((void*) S.mKraw, (size_t) npos * IDX_D * 2, false, true);
         if (S.mKpool) f((void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, false);
     }

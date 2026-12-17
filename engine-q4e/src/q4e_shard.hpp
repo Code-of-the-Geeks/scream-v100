@@ -192,5 +192,109 @@ Q4E_HD int ep_pick(const int* sel, const float* wsel, int k, int e0, int ne, int
     return n;
 }
 
+// ---------------------------------------------------------------- GDN and attention: the kernels' slots a card
+// The GDN and attention kernels have a fixed geometry a card: kh key heads, vh value heads (two cards' halves), qg query heads
+// sharing one KV head (the GQA group). A card's heads go into those slots, the slots past its heads hold zero rows (their outputs
+// are zero; their output projection's columns are zero too, so they add nothing): two cards fill every slot.
+struct Slots {
+    int kh = 0, vh = 0, qg = 0;
+};
+inline Slots slots(const Model& m) { return {m.nkh / 2, m.nvh / 2, m.nqh / m.nkvh}; }
+// GDN: key slot s holds key head kh.r0 + s (-1: none); value slots: [s] the key slot's first value head, [kh + s] its second (nkh
+// + key head), as k_gdn_core pairs them (value slot h with key slot h % kh)
+inline std::vector<int> gdn_kslots(const CardMap& cm, const Model& m) {
+    const Slots sl = slots(m);
+    std::vector<int> v((size_t) sl.kh, -1);
+    for (int s = 0; s < cm.kh.n && s < sl.kh; ++s) v[(size_t) s] = cm.kh.r0 + s;
+    return v;
+}
+inline std::vector<int> gdn_vslots(const CardMap& cm, const Model& m) {
+    const Slots sl = slots(m);
+    std::vector<int> v((size_t) sl.vh, -1);
+    for (int s = 0; s < cm.kh.n && s < sl.kh; ++s) v[(size_t) s] = cm.kh.r0 + s, v[(size_t) (sl.kh + s)] = m.nkh + cm.kh.r0 + s;
+    return v;
+}
+// attention: the card's KV heads, a group each (its K/V and its query slots); query slot s of KV head g's group holds query head
+// g qg + s when the card has it (-1: none). Query head h uses KV head h / qg
+inline std::vector<int> kv_groups(const CardMap& cm) {
+    std::vector<int> v;
+    for (int g = cm.kvh.r0; g < cm.kvh.end(); ++g) v.push_back(g);
+    return v;
+}
+inline std::vector<int> attn_qslots(const CardMap& cm, const Model& m, int g) {
+    const int qg = slots(m).qg;
+    std::vector<int> v((size_t) qg, -1);
+    for (int s = 0; s < qg; ++s) {
+        const int h = g * qg + s;
+        if (h >= cm.qh.r0 && h < cm.qh.end()) v[(size_t) s] = h;
+    }
+    return v;
+}
+// a group with at least one of the card's query heads (the others only keep their KV head's cache)
+inline bool live(const std::vector<int>& qs) {
+    for (int h : qs)
+        if (h >= 0) return true;
+    return false;
+}
+// "" when every card's heads fit the slots (the GDN key heads, two KV heads a card at most), else what does not
+inline std::string slot_gate(const Map& mp, const Model& m) {
+    const Slots sl = slots(m);
+    for (int c = 0; c < mp.nc; ++c) {
+        const CardMap& cm = mp.card[c];
+        if (cm.kh.n > sl.kh || cm.kvh.n > 2 || m.nqh % m.nkvh)
+            return "q4e: card " + std::to_string(c) + " of " + std::to_string(mp.nc) + ": its heads do not fit the kernels' slots (" +
+                   std::to_string(cm.kh.n) + " GDN key heads of " + std::to_string(sl.kh) + ", " + std::to_string(cm.kvh.n) + " KV heads)";
+        bool seen = false;
+        for (int g : kv_groups(cm)) seen |= live(attn_qslots(cm, m, g));
+        if (!seen) return "q4e: card " + std::to_string(c) + ": no query head in its KV heads' groups";
+    }
+    return "";
+}
+
+// the loader's ranges in the slots (first, count; first -1: count zero rows or columns). attn_q rows ([q | gate] 2 hd a head) and
+// attn_output columns (hd a head) of KV head g's group's query slots
+using Ranges = std::vector<std::pair<int, int>>;
+inline Ranges attn_q_rows(const CardMap& cm, const Model& m, int g) {
+    Ranges r;
+    for (int h : attn_qslots(cm, m, g)) r.push_back({h < 0 ? -1 : h * 2 * m.hd, 2 * m.hd});
+    return r;
+}
+inline Ranges attn_o_cols(const CardMap& cm, const Model& m, int g) {
+    Ranges r;
+    for (int h : attn_qslots(cm, m, g)) r.push_back({h < 0 ? -1 : h * m.hd, m.hd});
+    return r;
+}
+// GDN: attn_qkv_gate rows q | k (key slots) | v | z (value slots), hs a head; ssm_beta_alpha rows beta | alpha (a value slot
+// each); ssm_out columns (hs a value slot); the conv's channel blocks (hs each) q | k | v
+inline Ranges gdn_qkvz_rows(const CardMap& cm, const Model& m) {
+    const std::vector<int> ks = gdn_kslots(cm, m), vs = gdn_vslots(cm, m);
+    Ranges r;
+    for (int h : ks) r.push_back({h < 0 ? -1 : h * m.hs, m.hs});
+    for (int h : ks) r.push_back({h < 0 ? -1 : m.nkh * m.hs + h * m.hs, m.hs});
+    for (int h : vs) r.push_back({h < 0 ? -1 : 2 * m.nkh * m.hs + h * m.hs, m.hs});
+    for (int h : vs) r.push_back({h < 0 ? -1 : 2 * m.nkh * m.hs + m.nvh * m.hs + h * m.hs, m.hs});
+    return r;
+}
+inline Ranges gdn_ba_rows(const CardMap& cm, const Model& m) {
+    const std::vector<int> vs = gdn_vslots(cm, m);
+    Ranges r;
+    for (int h : vs) r.push_back({h < 0 ? -1 : h, 1});
+    for (int h : vs) r.push_back({h < 0 ? -1 : m.nvh + h, 1});
+    return r;
+}
+inline Ranges gdn_out_cols(const CardMap& cm, const Model& m) {
+    Ranges r;
+    for (int h : gdn_vslots(cm, m)) r.push_back({h < 0 ? -1 : h * m.hs, m.hs});
+    return r;
+}
+inline std::vector<int> gdn_conv_ch(const CardMap& cm, const Model& m) {
+    const std::vector<int> ks = gdn_kslots(cm, m), vs = gdn_vslots(cm, m);
+    std::vector<int> v;
+    for (int h : ks) v.push_back(h < 0 ? -1 : h * m.hs);
+    for (int h : ks) v.push_back(h < 0 ? -1 : m.nkh * m.hs + h * m.hs);
+    for (int h : vs) v.push_back(h < 0 ? -1 : 2 * m.nkh * m.hs + h * m.hs);
+    return v;
+}
+
 }  // namespace shard
 }  // namespace q4e
