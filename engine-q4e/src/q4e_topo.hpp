@@ -10,8 +10,10 @@
 // every other card, in card order without itself (recv_rank); a card pushes into each card-to-card peer's region.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #ifdef __CUDACC__
@@ -72,6 +74,51 @@ inline int card_argmax(int nc, F val) {
     return b;
 }
 
+// the drafter's row t merged over the cards (the host, after mtp_window / mtp_lay / the fold): card c's best of its part of the draft
+// vocabulary at mam[c][3 t] (value, its index in the part as float bits, S_c = sum exp(logit - value)). The draft is the best card's
+// (card_argmax: ties and NaNs to the lowest card), its probability over the draft vocabulary 1 / sum_c S_c exp(v_c - m), m the
+// largest value (std::max from card 0 up), the sum in card order
+struct Draft {
+    int card, idx;
+    float p;
+};
+inline Draft draft_merge(int nc, const float* const* mam, int t) {
+    auto v = [&](int j) { return mam[j][3 * t]; };
+    Draft d;
+    d.card = card_argmax(nc, v);
+    std::memcpy(&d.idx, &mam[d.card][3 * t + 1], 4);
+    float m = v(0);
+    for (int j = 1; j < nc; ++j) m = std::max(m, v(j));
+    float s = 0.f;
+    for (int j = 0; j < nc; ++j) s = card_acc(j, s, mam[j][3 * t + 2] * std::exp(v(j) - m));
+    d.p = 1.f / s;
+    return d;
+}
+
+// Q4E_XT's stamps (k_w_xchg8): card c's cycles of exchange x at st[c][3 x ..] (its put, its wait for every other card, the kernel);
+// summed over the exchanges every card stamped (cycles x us): the put and kernel as the mean over the cards, each card's wait, the
+// least wait (transport) and the largest less the least (skew)
+struct XtSum {
+    int cnt = 0;
+    double put = 0, w[NCMAX] = {}, wmin = 0, wdiff = 0, tot = 0;
+};
+inline void xt_add(XtSum& s, int nc, const long long* const* st, int x, double us) {
+    for (int c = 0; c < nc; ++c)
+        if (!st[c][x * 3 + 2]) return;
+    long long put = 0, tot = 0, lo = st[0][x * 3 + 1], hi = lo;
+    for (int c = 0; c < nc; ++c) {
+        const long long w = st[c][x * 3 + 1];
+        put += st[c][x * 3], tot += st[c][x * 3 + 2];
+        lo = std::min(lo, w), hi = std::max(hi, w);
+        s.w[c] += w * us;
+    }
+    s.put += put * (1.0 / nc) * us;
+    s.wmin += lo * us;
+    s.wdiff += (hi - lo) * us;
+    s.tot += tot * (1.0 / nc) * us;
+    ++s.cnt;
+}
+
 namespace topo {
 
 // which legs go card to card (symmetric); every other leg goes through host memory
@@ -97,6 +144,14 @@ struct Topo {
     bool all_p2p() const {
         for (int c = 0; c < nc; ++c)
             if (any_host(c)) return false;
+        return true;
+    }
+    // the same cards and the same card-to-card legs (a captured graph's exchange pointers hold for exactly one such topology)
+    bool same(const Topo& o) const {
+        if (nc != o.nc) return false;
+        for (int a = 0; a < nc; ++a)
+            for (int b = 0; b < nc; ++b)
+                if (leg_p2p(a, b) != o.leg_p2p(a, b)) return false;
         return true;
     }
 };
