@@ -3814,9 +3814,10 @@ class Served : public ServeEngine {
         lanes_init();
         pend.on = false;   // the one conversation's pending pairs (a slot's prompt read) are not caught up in a batched window
         d0 = -1;
-        // the draft layer after the window: on the cards right after it (the fold), or, where the fold cannot run (no card-to-card
-        // copies: Q4E_XCHG=host; Q4E_FOLD=0), over the kept rows in batch_commit, as the one conversation's catch-up (issue #46: the
-        // window threw "no fold here" and the engine ended as soon as two conversations decoded at once)
+        // the draft layer after the window: on the cards right after it (the fold), or, where the fold cannot run (en.fold_ok false:
+        // a host leg without Q4E_FOLD=host, Q4E_FOLD=0, the token table not page-locked), over the kept rows in batch_commit, as the
+        // one conversation's catch-up (issue #46: the window threw "no fold here" and the engine ended as soon as two conversations
+        // decoded at once)
         fold = fold && mtp;
         vcu = fold && !en.fold_ok;
         fold = fold && en.fold_ok;
@@ -4323,30 +4324,30 @@ int main(int argc, char** argv) {
                     prof_print();
                     g_prof.sum.clear(), g_prof.tokens = 0;
                 }
-                if (en.k[0].xt && T <= 3) {   // the last 8000 exchanges: each card's wait for the other's first word (cycles -> us at the SM clock)
-                    std::vector<long long> a((size_t) 8192 * 3), b(a.size());
-                    CK(cudaSetDevice(en.k[0].dev));
-                    CK(cudaMemcpy(a.data(), en.k[0].xt, a.size() * 8, cudaMemcpyDeviceToHost));
-                    CK(cudaSetDevice(en.k[1].dev));
-                    CK(cudaMemcpy(b.data(), en.k[1].xt, b.size() * 8, cudaMemcpyDeviceToHost));
+                if (en.k[0].xt && T <= 3) {   // the last 8000 exchanges: each card's wait for the others' first words (cycles -> us at the SM clock)
+                    std::vector<std::vector<long long>> a((size_t) en.nc, std::vector<long long>((size_t) 8192 * 3));
+                    const long long* st[NCMAX];
+                    for (int c = 0; c < en.nc; ++c) {
+                        CK(cudaSetDevice(en.k[(size_t) c].dev));
+                        CK(cudaMemcpy(a[(size_t) c].data(), en.k[(size_t) c].xt, a[(size_t) c].size() * 8, cudaMemcpyDeviceToHost));
+                        st[c] = a[(size_t) c].data();
+                    }
                     int clk = 0;
                     CK(cudaDeviceGetAttribute(&clk, cudaDevAttrClockRate, en.k[0].dev));   // kHz
                     const double us = 1e3 / clk;
-                    double put = 0, w0 = 0, w1 = 0, wmin = 0, wdiff = 0, tot = 0;
-                    int cnt = 0;
-                    for (int x = 0; x < 8192; ++x) {
-                        if (!a[x * 3 + 2] || !b[x * 3 + 2]) continue;
-                        put += (a[x * 3] + b[x * 3]) * 0.5 * us;
-                        w0 += a[x * 3 + 1] * us, w1 += b[x * 3 + 1] * us;
-                        wmin += std::min(a[x * 3 + 1], b[x * 3 + 1]) * us;
-                        wdiff += std::abs(a[x * 3 + 1] - b[x * 3 + 1]) * us;
-                        tot += (a[x * 3 + 2] + b[x * 3 + 2]) * 0.5 * us;
-                        ++cnt;
+                    XtSum xs;
+                    for (int x = 0; x < 8192; ++x) xt_add(xs, en.nc, st, x, us);
+                    if (const int cnt = xs.cnt) {
+                        std::string w;
+                        for (int c = 0; c < en.nc; ++c) {
+                            char b[48];
+                            std::snprintf(b, sizeof b, "%scard %d %.2f", c ? " / " : "", c, xs.w[c] / cnt);
+                            w += b;
+                        }
+                        std::fprintf(stderr, "q4e: exchanges (%d, at %d MHz): put %.2f us, wait %s us, the lesser wait %.2f "
+                                             "(transport), the difference %.2f (skew), kernel %.2f us\n", cnt, clk / 1000, xs.put / cnt, w.c_str(),
+                                     xs.wmin / cnt, xs.wdiff / cnt, xs.tot / cnt);
                     }
-                    if (cnt)
-                        std::fprintf(stderr, "q4e: exchanges (%d, at %d MHz): put %.2f us, wait card 0 %.2f / card 1 %.2f us, the lesser wait %.2f "
-                                             "(transport), the difference %.2f (skew), kernel %.2f us\n", cnt, clk / 1000, put / cnt, w0 / cnt, w1 / cnt,
-                                     wmin / cnt, wdiff / cnt, tot / cnt);
                     for (auto& kc : en.k) {
                         CK(cudaSetDevice(kc.dev));
                         CK(cudaMemset(kc.xt, 0, (size_t) 8192 * 3 * 8));
@@ -4381,7 +4382,7 @@ int main(int argc, char** argv) {
             const bool tstat = std::getenv("Q4E_TREESTAT") != nullptr;
             int alt0 = -1, ts_mis = 0;
             long ts_n[2][TMAX] = {}, ts_t1[2][TMAX] = {}, ts_t2[2][TMAX] = {};
-            auto top2 = [&](int row, int best) {   // the runner-up of the drafter's logits row over both cards' halves
+            auto top2 = [&](int row, int best) {   // the runner-up of the drafter's logits row over every card's part, in card order
                 float b0 = -INFINITY, b1 = -INFINITY;
                 int i0 = -1, i1 = -1;
                 std::vector<float> v;
