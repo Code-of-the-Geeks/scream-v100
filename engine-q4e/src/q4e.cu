@@ -1,6 +1,6 @@
 // q4e: our own engine for Qwen4-35B-A3B on two Tesla P100 16 GB (4 Dec 2026). Phase 1: correctness.
 //
-// Every layer runs on both cards at once, each with half of it:
+// Every layer runs on both cards at once, each with its part of it (src/q4e_shard.hpp's map; on two cards, half):
 //   - GDN: value heads {8c..8c+7, 16+8c..16+8c+7} and key heads 8c..8c+7;
 //   - attention: query heads 8c..8c+7 and KV head c;
 //   - MoE: rows 256c..256c+255 of every expert's gate and up, the same columns of its down; the shared expert likewise;
@@ -39,6 +39,7 @@
 #include "q4e_kern.cuh"
 #include "q4e_win.cuh"
 #include "q4e_serve.hpp"
+#include "q4e_shard.hpp"
 
 namespace q4e {
 
@@ -304,6 +305,7 @@ struct Layer {
 
 struct Card {
     int dev = 0, c = 0;
+    shard::CardMap sm;              // this card's part of the model (Engine::smap)
     cudaStream_t st{};
     cudaStream_t st2{};             // the window graphs' second branch (the shared expert's gate|up beside the routed experts)
     cudaEvent_t evf{}, evj{};
@@ -516,7 +518,7 @@ std::string blk(int il, const char* name) { return "blk." + std::to_string(il) +
 
 // one layer's weights for card k (il = NL: the MTP layer, blk.40)
 void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<int>& vh, const std::vector<int>& kh) {
-    const int c = k.c;
+    const shard::CardMap& sm = k.sm;
     L.attn = (il + 1) % 4 == 0 || il == NL;   // the MTP layer (blk.40) is attention
     L.hca_norm = upload_f(f32_of(g.t(blk(il, "hc_attn_norm.weight"))));
     L.hcf_norm = upload_f(f32_of(g.t(blk(il, "hc_ffn_norm.weight"))));
@@ -556,7 +558,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& so = g.t(blk(il, "ssm_out.weight"));   // [4096 in] -> 2048 out: this card's heads' columns
         std::vector<std::pair<int, int>> cr;
         for (int h : vh) cr.push_back({h * HS, HS});
-        L.ssm_out = mat(so, take_cols(so, cr), 16 * HS);
+        L.ssm_out = mat(so, take_cols(so, cr), (int) vh.size() * HS);
         L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
         L.S = dalloc((size_t) 16 * HS * HS);
         L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
@@ -565,13 +567,12 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
         const GTensor& wk = g.t(blk(il, "attn_k.weight"));
         const GTensor& wv = g.t(blk(il, "attn_v.weight"));
-        std::vector<uint8_t> qkv = take_rows(wq, {{c * 8 * 2 * HD, 8 * 2 * HD}}), kb = take_rows(wk, {{c * HD, HD}}),
-                             vb = take_rows(wv, {{c * HD, HD}});
+        std::vector<uint8_t> qkv = take_rows(wq, {sm.qh.pr(2 * HD)}), kb = take_rows(wk, {sm.kvh.pr(HD)}), vb = take_rows(wv, {sm.kvh.pr(HD)});
         qkv.insert(qkv.end(), kb.begin(), kb.end());
         qkv.insert(qkv.end(), vb.begin(), vb.end());
         L.wqkv = mat(wq, qkv, N);
         const GTensor& wo = g.t(blk(il, "attn_output.weight"));
-        L.wo = mat(wo, take_cols(wo, {{c * 8 * HD, 8 * HD}}), 8 * HD);
+        L.wo = mat(wo, take_cols(wo, {sm.qh.pr(HD)}), sm.qh.n * HD);
         L.q_norm = upload_f(f32_of(g.t(blk(il, "attn_q_norm.weight"))));
         L.k_norm = upload_f(f32_of(g.t(blk(il, "attn_k_norm.weight"))));
         if (g.find(blk(il, "indexer.q_proj.weight"))) {
@@ -654,13 +655,13 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
                 std::fprintf(stderr, "q4e: Q4E_ON=rbf: the router is not BF16 exactly, F32 kept\n");
         }
         const GTensor& sg = g.t(blk(il, "ffn_gate_shexp.weight"));
-        L.sh_gate = mat(sg, take_rows(sg, {{c * FFH, FFH}}), N);
+        L.sh_gate = mat(sg, take_rows(sg, {sm.sh_ff.pr()}), N);
         const GTensor& su = g.t(blk(il, "ffn_up_shexp.weight"));
-        L.sh_up = mat(su, take_rows(su, {{c * FFH, FFH}}), N);
+        L.sh_up = mat(su, take_rows(su, {sm.sh_ff.pr()}), N);
         const GTensor& sd = g.t(blk(il, "ffn_down_shexp.weight"));
-        L.sh_down = mat(sd, take_cols(sd, {{c * FFH, FFH}}), FFH);
+        L.sh_down = mat(sd, take_cols(sd, {sm.sh_ff.pr()}), sm.sh_ff.n);
         {
-            std::vector<uint8_t> gu = take_rows(sg, {{c * FFH, FFH}}), ub = take_rows(su, {{c * FFH, FFH}});
+            std::vector<uint8_t> gu = take_rows(sg, {sm.sh_ff.pr()}), ub = take_rows(su, {sm.sh_ff.pr()});
             gu.insert(gu.end(), ub.begin(), ub.end());
             L.sh_gu = mat(sg, gu, N);
         }
@@ -670,20 +671,21 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         L.gu_type = (int) ge.type;
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
         L.gu_rb = ge.row_bytes();
-        L.gu_eb = L.gu_rb * FFH;
+        // experts sm.exp, FF rows sm.ff of each (gate and up rows, down columns)
+        L.gu_eb = L.gu_rb * sm.ff.n;
         L.d_type = (int) de.type;
-        L.d_rb = L.d_type == T_Q6_K ? Q6K_SB : row_bytes(L.d_type, FFH);
+        L.d_rb = L.d_type == T_Q6_K ? (size_t) Q6K_SB * (sm.ff.n / 256) : row_bytes(L.d_type, sm.ff.n);
         L.d_eb = L.d_rb * N;
         std::vector<uint8_t> gb, ub, db;
-        gb.reserve(L.gu_eb * NEXP);
-        ub.reserve(L.gu_eb * NEXP);
-        db.reserve(L.d_eb * NEXP);
-        for (int e = 0; e < NEXP; ++e) {
-            auto a = take_rows(ge, {{c * FFH, FFH}}, e);
+        gb.reserve(L.gu_eb * sm.exp.n);
+        ub.reserve(L.gu_eb * sm.exp.n);
+        db.reserve(L.d_eb * sm.exp.n);
+        for (int e = sm.exp.r0; e < sm.exp.end(); ++e) {
+            auto a = take_rows(ge, {sm.ff.pr()}, e);
             gb.insert(gb.end(), a.begin(), a.end());
-            auto b = take_rows(ue, {{c * FFH, FFH}}, e);
+            auto b = take_rows(ue, {sm.ff.pr()}, e);
             ub.insert(ub.end(), b.begin(), b.end());
-            auto d = take_cols(de, {{c * FFH, FFH}}, e);
+            auto d = take_cols(de, {sm.ff.pr()}, e);
             db.insert(db.end(), d.begin(), d.end());
         }
         L.gate_e = upload(gb.data(), gb.size());
@@ -763,13 +765,9 @@ void load_card(Card& k, const GgufMin& g) {
     CK(cudaEventCreateWithFlags(&k.evf4, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&k.evj4, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&k.evj5, cudaEventDisableTiming));
-    const int c = k.c;
     k.L.resize(NL);
     // this card's GDN heads: value heads (global) and key heads
-    std::vector<int> vh, kh;
-    for (int j = 0; j < 8; ++j) vh.push_back(8 * c + j);
-    for (int j = 0; j < 8; ++j) vh.push_back(16 + 8 * c + j);
-    for (int j = 0; j < 8; ++j) kh.push_back(8 * c + j);
+    const std::vector<int> vh = shard::gdn_vh(k.sm, NKH), kh = shard::gdn_kh(k.sm);
     for (int il = 0; il < NL; ++il) {
         load_layer(k, g, k.L[il], il, vh, kh);
         if (k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
@@ -792,7 +790,7 @@ void load_card(Card& k, const GgufMin& g) {
     k.head_down = mat_all(g.t("output_hc_down.weight"));
     k.head_up = mat_all(g.t("output_hc_up.weight"));
     const GTensor& o = g.t("output.weight");
-    k.out = mat(o, take_rows(o, {{c * VOCAB / 2, VOCAB / 2}}), N);
+    k.out = mat(o, take_rows(o, {k.sm.vocab.pr()}), N);
     // activations
     k.res = dalloc(D); k.xn = dalloc(D); k.li = dalloc(LR + HC); k.lo = dalloc(LR); k.gate = dalloc(D); k.mixed = dalloc(N);
     k.part = dalloc(N); k.full = dalloc(N); k.emb = dalloc(N); k.ple_emb = dalloc(N);
@@ -958,6 +956,7 @@ struct Engine {
     // each slot's pictures (7 Dec; ids at or above IMAGE_TOK in its tokens): their cells, grids and, while a read needs them, rows.
     // They go where the slot's conversation goes (copy_slot, park_slot / unpark)
     std::vector<std::vector<Image>> sgeo = std::vector<std::vector<Image>>(1);
+    shard::Map smap;   // each card's part of the model (its heads, experts, FF rows, vocabulary)
     bool p2p = false, use_graph = true;
     bool fold_ok = false;   // the fold can run: its legs (fold_legs), the token table registered for the cards
     bool fold_legs = false; // the fold's words placed: every leg card to card, or Q4E_FOLD=host (setup_exchange)
@@ -982,6 +981,13 @@ struct Engine {
         check_card_count(visible);   // k[0], k[1] on CUDA ordinals 0 and 1: any other count is an error, not a silent pick
         nc = visible;
         k.resize((size_t) nc);
+        {
+            std::string se;
+            shard::Model sh;
+            sh.nexp = NEXP, sh.ff = FF, sh.ff_sh = FF, sh.nqh = NQH, sh.nkvh = 2, sh.hd = HD, sh.nkh = NKH, sh.nvh = NVH, sh.hs = HS;
+            sh.vocab = VOCAB, sh.nidx = IDX_H;
+            if (!shard::make(sh, nc, smap, se)) throw std::runtime_error("q4e: " + se);
+        }
         tok_embd = &g.t("token_embd.weight");
         ple_tab = &g.t("per_layer_token_embd.weight");
         tok_data = tok_embd->data;
@@ -1010,6 +1016,7 @@ struct Engine {
         for (int c = 0; c < nc; ++c) {
             k[c].c = c;
             k[c].dev = c;
+            k[c].sm = smap.card[c];
             load_card(k[c], g);
             CK(cudaMalloc(&k[c].d_pos, 4));
             if (VISION) CK(cudaMalloc(&k[c].rtab, (size_t) MAXPOS * 3 * 4));   // before the K/V takes what is left
@@ -3152,7 +3159,7 @@ struct Engine {
         s_T = 0;
         s_long = false;
     }
-    // the draft vocabulary (uint32 ids) by halves: card c's output rows for its half
+    // the draft vocabulary (uint32 ids) over the cards in card order (shard::part): card c's output rows for its part
     void load_drafter(const std::string& vocab_path) {
         std::ifstream f(vocab_path, std::ios::binary | std::ios::ate);
         if (!f) throw std::runtime_error("q4e: no draft vocabulary " + vocab_path);
@@ -3160,10 +3167,10 @@ struct Engine {
         f.seekg(0);
         f.read((char*) v.data(), (std::streamsize) v.size() * 4);
         const GTensor& o = g.t("output.weight");
-        const size_t half = (v.size() + 1) / 2;
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
-            kc.dids.assign(v.begin() + kc.c * half, v.begin() + std::min(v.size(), (kc.c + 1) * half));
+            const shard::Range dr = shard::part((int) v.size(), nc, kc.c);
+            kc.dids.assign(v.begin() + dr.r0, v.begin() + dr.end());
             kc.nd = (int) kc.dids.size();
             std::vector<std::pair<int, int>> rows;
             for (int id : kc.dids) rows.push_back({id, 1});

@@ -193,6 +193,49 @@ static void legality() {
     group("legality: partitions, whole blocks, GQA, refusals", r0, f0);
 }
 
+// the loader's ranges over the map (load_layer / load_card): GDN's attn_qkv_gate rows, beta_alpha rows, ssm_out columns from the
+// card's heads; every expert tensor's bytes over the cards; down's padded Q6_K rows
+static void loads() {
+    const int r0 = runs, f0 = fails;
+    constexpr int NKH = 16, NVH = 32, HS = 128, Q6K_SB = 224;
+    for (int nc = 2; nc <= 3; ++nc) {
+        const Map mp = map_of(nc);
+        const std::string N = " N=" + std::to_string(nc);
+        std::vector<int> seen(2 * NKH * HS + 2 * NVH * HS, 0), ba(2 * NVH, 0);
+        bool per = true, cols = true;
+        long long gu = 0;
+        for (int c = 0; c < nc; ++c) {
+            const CardMap& cm = mp.card[c];
+            const std::vector<int> kh = gdn_kh(cm), vh = gdn_vh(cm, NKH);
+            std::vector<std::pair<int, int>> r, rb;
+            for (int h : kh) r.push_back({h * HS, HS});
+            for (int h : kh) r.push_back({NKH * HS + h * HS, HS});
+            for (int h : vh) r.push_back({2 * NKH * HS + h * HS, HS});
+            for (int h : vh) r.push_back({2 * NKH * HS + NVH * HS + h * HS, HS});
+            for (int h : vh) rb.push_back({h, 1}), rb.push_back({NVH + h, 1});
+            int rows = 0;
+            for (auto [a, n] : r) {
+                rows += n;
+                for (int i = a; i < a + n; ++i) ++seen[i];
+            }
+            for (auto [a, n] : rb) ++ba[a];
+            per &= rows == 768 * cm.kh.n;
+            for (int h : vh) cols &= whole({h * HS, HS}, 32);
+            gu += (long long) cm.exp.n * cm.ff.n;   // gate / up rows held, times the row bytes
+            const int d_sb = cm.ff.n / 256;           // down's Q6_K superblocks a row (padded to Q6K_SB each)
+            expect(cm.ff.n % 256 == 0 && Q6K_SB * d_sb == (nc == 2 ? Q6K_SB : 2 * Q6K_SB), "down's Q6_K row: Q6K_SB a 256 columns" + N + S(c));
+        }
+        bool once = true;
+        for (int v : seen) once &= v == 1;
+        for (int v : ba) once &= v == 1;
+        expect(per, "attn_qkv_gate: 768 rows a key head (q | k | 2 v | 2 z)" + N);
+        expect(once, "attn_qkv_gate and beta_alpha: every row on exactly one card" + N);
+        expect(cols, "ssm_out: each value head's 128 columns whole Q8_0 blocks" + N);
+        expect(gu == 256LL * 512, "routed experts: the cards hold every expert's FF rows exactly once" + N);
+    }
+    group("load ranges: GDN rows, ssm_out columns, expert bytes", r0, f0);
+}
+
 static void replicated() {
     const int r0 = runs, f0 = fails;
     for (int nc = 2; nc <= 3; ++nc) {
@@ -236,6 +279,7 @@ int main() {
     golden2();
     golden3();
     legality();
+    loads();
     replicated();
     gates();
     std::printf("%d of %d checks passed\n", runs - fails, runs);
