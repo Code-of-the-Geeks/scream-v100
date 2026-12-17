@@ -48,6 +48,18 @@ cancels. Engineering log with every number and dead end:
 
 ## q4e engine highlights
 
+- 🆕 **Third V100 + the 3-card large-prompt fix (17 Dec 2026):** q4e now serves Qwen4-35B-A3B
+  UD-Q4_K_XL across **3× 16 GB V100** (auto-detection picks host exchange with fold). The first
+  multi-chunk prefill (> 4,096 tok) at N=3 died with an illegal memory access (deterministic 3/3,
+  fold on and off); fixed on `nway-exchange` and merged to `main` (`50aecc6`): a total order for
+  repeated expert picks, plus a guard that zeroes a non-live KV group's partial instead of
+  multiplying stale attention rows by zero `wo`. Test-first (16 FAILs + SIGSEGV before the fix,
+  205/205 after), GPU-verified (497-tok identity, 1k/2k/6.4k-token probes, edit + 38.8k read
+  complete where they crashed or were blocked before), independent audit SOUND. bench.py A/B
+  matrix, post-fix re-run: N=2 (GPU0+1, NVLink) writing median **223.6**, edits **487.8** py /
+  **519.5** md, 38.8k read **3,237.1** / write 179.7; N=3 (GPU0+1+2, host) writing **178.7**,
+  edits **387.1** / **407.6**, read **2,555.1** / write 161.6. N=2 is within noise of the pre-fix
+  build; the third card buys K/V capacity, not read speed (host exchange costs -21% on the cold read).
 - 🆕 **Faster long prompt reads on q4e (16 Dec 2026):** a new kernel for the read's sparse attention (`Q4E_PF_QSA2=1`, the same
   bits, now in both configs) and an opt-in higher power limit while a long prompt is read (`Q4E_READ_POWER=185`: the engine raises
   the cards' limit for reads of 8,192 tokens or more and puts it back 2 s after; it needs sudo without a password for `nvidia-smi`).
