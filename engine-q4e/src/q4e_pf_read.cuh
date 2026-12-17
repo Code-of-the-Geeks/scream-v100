@@ -278,17 +278,19 @@ struct Chunk {
     }
     // the tokens before QSA_LONG: causal over the cache and the chunk (k_pf_attn); from QSA_LONG on: the indexer's q, the block
     // scores, the selection (k_idx_sel's rules) and k_w_attn3 over the selected positions
-    // select: the indexer's query, the block scores and the selection too (false: the other card makes them, attn_qsa gets them)
+    // select: the indexer's query, the block scores and the selection too (false: the other card makes them, attn_qsa gets them;
+    // or L is a second KV head's group, Layer::kv2, which reads its layer's). A second group writes no indexer keys (its layer's
+    // are the same), and a group without query heads of this card (Layer::live) only its K / V
     static void attn_pre(Bufs& b, const Layer& L, int T, int pos0, bool select = true) {
         dense8(L.wqkv, 4608, N, 1, b.mixed_h, N, T, b.qkv, 4608, 0, 1.f, 0, nullptr, 0, b.st);
         if (L.kt.bt) k_kv_claim<<<1, 32, 0, b.st>>>(L.Kc, L.Vc, L.kt, b.dpos, b.dT);   // two tiers: the half's blocks get slots
         k_w_attn_prep<<<dim3(9, T), 256, 0, b.st>>>(b.qkv, L.q_norm, L.k_norm, L.Kc, L.Vc, b.dpos, ROPE_BASE, EPS, b.dT, L.kt);
         const bool qsa = L.idx_k.d != nullptr;
-        if (qsa) idx_keys(b, L, T, b.dpos);
+        if (qsa && !L.kvg) idx_keys(b, L, T, b.dpos);
         const int td = qsa ? Bufs::dense_tokens(T, pos0) : T;
-        if (td > 0) k_pf_attn<<<cdiv(td, 4), 256, 0, b.st>>>(b.qkv, L.Kc, L.Vc, pos0, td, 1.f / 16.f, b.att, g_kid ? KvTier{} : L.kt);
+        if (td > 0 && L.live) k_pf_attn<<<cdiv(td, 4), 256, 0, b.st>>>(b.qkv, L.Kc, L.Vc, pos0, td, 1.f / 16.f, b.att, g_kid ? KvTier{} : L.kt);
         amark(b, "attn: qkv, keys");
-        if (td < T && select) {
+        if (td < T && select && !L.kvg) {
             const int Tq = T - td, r0 = pos0 + td;
             sgemm(L.idx_q, IDX_H * IDX_D, N, b.mixed + (size_t) td * N, N, Tq, b.iqr, IDX_H * IDX_D, b.st);
             k_idx_prep<<<dim3(IDX_H, Tq), IDX_D, 0, b.st>>>(b.iqr, L.idx_qn, b.dposq, ROPE_BASE, EPS, b.iq, b.dTq);
@@ -410,19 +412,29 @@ struct Chunk {
         }
         amark(b0, "attn: qsa (+ copies)");
     }
-    static void attn_post(Bufs& b, const Layer& L, int T, int pos0) {
+    // acc: added to part (a second KV head's group after the first)
+    static void attn_post(Bufs& b, const Layer& L, int T, int pos0, bool acc = false) {
         const int td = qsa_first(L, T, pos0), Tq = T - td;
         if (Tq > 0) {
             const int G = kq_on() ? std::min(g_qg, g_qk) : g_qg;
             k_pf_attn3c<<<dim3(8, Tq), 256, 0, b.st>>>(b.apart, G, b.pln, b.qkv + (size_t) td * 4608, b.att + (size_t) td * 2048);
         }
-        dense8(L.wo, N, 2048, 1, b.att, 2048, T, b.part, N, 0, 1.f, 0, nullptr, 0, b.st);
+        dense8(L.wo, N, 2048, 1, b.att, 2048, T, b.part, N, 0, 1.f, acc ? 1 : 0, nullptr, 0, b.st);
+    }
+    // a second KV head's group (three cards, Layer::kv2) of nb halves after their first group's output: its K / V, then when the card
+    // has query heads in it their attention over the first group's selection and their output added
+    static void attn_kv2(Bufs* const* bs, const int* Ts, const int* p0s, int nb, const Layer& G) {
+        for (int i = 0; i < nb; ++i) attn_pre(*bs[i], G, Ts[i], p0s[i], false);
+        if (!G.live) return;
+        attn_qsa(bs, Ts, p0s, nb, G);
+        for (int i = 0; i < nb; ++i) attn_post(*bs[i], G, Ts[i], p0s[i], true);
     }
     static void attn(Bufs& b, const Layer& L, int T, int pos0) {
         attn_pre(b, L, T, pos0);
         Bufs* bs[1] = {&b};
         attn_qsa(bs, &T, &pos0, 1, L);
         attn_post(b, L, T, pos0);
+        if (L.kv2) attn_kv2(bs, &T, &pos0, 1, *L.kv2);
     }
     // the router, the grouping, the experts and the shared expert: part = the MoE's partial sum (mixed already there)
     static void route(Bufs& b, const Layer& L, int T) {
@@ -517,8 +529,9 @@ struct Chunk {
         sum(b, T);
     }
     // the MTP layer's cache at positions pos0 + 1 .. pos0 + T from the pairs (memb[t]: the token at pos0 + 1 + t, res[t]: the
-    // main model's last residual at pos0 + t): its input projection, its attention mixer, wqkv's k and v rows (this card's KV
-    // head) into K / V, QSA's keys. Its attention, its MoE and its draft are left out: only the cache carries on
+    // main model's last residual at pos0 + t): its input projection, its attention mixer, wqkv's k and v rows (each of this card's
+    // KV heads' groups: rows 4096 .. 4607, after its 8 query slots of 512) into K / V, QSA's keys. Its attention, its MoE and its
+    // draft are left out: only the cache carries on
     static void mtp_kv(Bufs& b, const Card& kc, int T) {
         const Layer& L = kc.mtp;
         k_pf_mtp_in<<<dim3(HC + 1, T), 256, 0, b.st>>>(b.memb, b.res, kc.enorm, kc.hnorm, b.mx, T, EPS);
@@ -529,13 +542,15 @@ struct Chunk {
         m.res = b.mres;
         m.sqp = b.msqp;
         hc(m, L.hca_norm, L.hca_di, L.hca_up, T);
-        Mat kv = L.wqkv;   // rows 4096..4607: k | v
-        kv.q8 += (size_t) 4096 * N;
-        kv.q8d += (size_t) 4096 * (N / 32);
-        kv.nrows = 512;
-        dense8(kv, 512, N, 1, b.mixed_h, N, T, b.qkv + 4096, 4608, 0, 1.f, 0, nullptr, 0, b.st);
-        if (L.kt.bt) k_kv_claim<<<1, 32, 0, b.st>>>(L.Kc, L.Vc, L.kt, b.dposm, b.dT);
-        k_w_attn_prep<<<dim3(9, T), 256, 0, b.st>>>(b.qkv, L.q_norm, L.k_norm, L.Kc, L.Vc, b.dposm, ROPE_BASE, EPS, b.dT, L.kt);   // (q rows: unused)
+        for (const Layer* A = &L; A; A = A->kv2) {
+            Mat kv = A->wqkv;   // rows 4096..4607: k | v
+            kv.q8 += (size_t) 4096 * N;
+            kv.q8d += (size_t) 4096 * (N / 32);
+            kv.nrows = 512;
+            dense8(kv, 512, N, 1, b.mixed_h, N, T, b.qkv + 4096, 4608, 0, 1.f, 0, nullptr, 0, b.st);
+            if (A->kt.bt) k_kv_claim<<<1, 32, 0, b.st>>>(A->Kc, A->Vc, A->kt, b.dposm, b.dT);
+            k_w_attn_prep<<<dim3(9, T), 256, 0, b.st>>>(b.qkv, A->q_norm, A->k_norm, A->Kc, A->Vc, b.dposm, ROPE_BASE, EPS, b.dT, A->kt);   // (q rows: unused)
+        }
         if (L.idx_k.d) idx_keys(b, L, T, b.dposm);
     }
 };
@@ -1042,12 +1057,22 @@ struct Reader {
                     Chunk::attn_qsa(bs, hlen, ps, 2, en.k[c].L[il], pre);
                 }
                 if (timing) cover(en.k[0].L[il], ps);
+                // a second KV head's group (three cards: Layer::kv2) after both halves' first-group outputs, before their exchanges
+                const bool g2 = en.k[0].L[il].kv2 != nullptr;
                 for (int h = 0; h < nh; ++h) {
                     for (int c = 0; c < nc; ++c) {
                         CK(cudaSetDevice(en.k[c].dev));
                         Chunk::attn_post(b[c][h], en.k[c].L[il], hlen[h], ps[h]);
                     }
-                    sf ? send_own(h, hlen[h]) : send(h, hlen[h]);
+                    if (!g2) sf ? send_own(h, hlen[h]) : send(h, hlen[h]);
+                }
+                if (g2) {
+                    for (int c = 0; c < nc; ++c) {
+                        CK(cudaSetDevice(en.k[c].dev));
+                        Bufs* bs[2] = {&b[c][0], &b[c][1]};
+                        Chunk::attn_kv2(bs, hlen, ps, nh, *en.k[c].L[il].kv2);
+                    }
+                    for (int h = 0; h < nh; ++h) sf ? send_own(h, hlen[h]) : send(h, hlen[h]);
                 }
                 mark("attention");
             }
