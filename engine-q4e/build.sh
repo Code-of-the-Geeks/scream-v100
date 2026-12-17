@@ -18,6 +18,11 @@ die() { echo "q4e build: $*" >&2; exit 1; }
 pick_toolchain
 say "nvcc $CUDA_VER ($NVCC), host compiler $("$HOSTCXX" -dumpfullversion 2>/dev/null || echo '?') ($HOSTCXX)"
 
+# the auto exchange's pair probe (src/q4e.cu probe_pair) reads NVML through the driver's libnvidia-ml.so.1, opened at run time:
+# the build needs only the toolkit's nvml.h (no -lnvidia-ml); -ldl for a glibc older than 2.34
+NVML_H=$(dirname "$(dirname "$NVCC")")/include/nvml.h
+[ -f "$NVML_H" ] || die "no $NVML_H (the CUDA toolkit's NVML header; the auto exchange's pair probe needs it)"
+
 B=$HERE/build
 mkdir -p "$B"
 NV=("$NVCC" -O3 -std=c++17 -arch=sm_70 -ccbin "$HOSTCXX" -diag-suppress 177)
@@ -30,7 +35,7 @@ say "compiling src/q4e.cu (6-10 minutes)"
 nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
-"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o"
+"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" -ldl
 say "done: $B/q4e"
 
 if [ "${BENCH:-0}" = 1 ]; then

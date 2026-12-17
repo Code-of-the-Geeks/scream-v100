@@ -16,6 +16,8 @@
 // vocabulary) and, with --greedy, PREFIX.<n>.tok (N greedy tokens).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
+#include <nvml.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1009,6 +1011,63 @@ void prof_print() {
     std::fprintf(stderr, " | total %.3f\n", t / g_prof.tokens);
 }
 
+// ------------------------------------------------------------------ the pair's link for the auto exchange (q4e_topo.hpp classify)
+// NVML through libnvidia-ml.so.1 opened at run time (the driver's library; the build does not link it): no library, a missing
+// symbol or a failed nvmlInit leave nvml false, and the pair UNKNOWN (host). The cards are matched by PCI bus id (NVML does not
+// follow CUDA_VISIBLE_DEVICES)
+static topo::PairProbe probe_pair(int da, int db) {
+    topo::PairProbe p;
+    if (cudaDeviceGetPCIBusId(p.a.bus, topo::BUS_LEN, da) != cudaSuccess) p.a.bus[0] = 0;
+    if (cudaDeviceGetPCIBusId(p.b.bus, topo::BUS_LEN, db) != cudaSuccess) p.b.bus[0] = 0;
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return p;
+    auto init = (decltype(&nvmlInit_v2)) dlsym(lib, "nvmlInit_v2");
+    auto shut = (decltype(&nvmlShutdown)) dlsym(lib, "nvmlShutdown");
+    auto by_bus = (decltype(&nvmlDeviceGetHandleByPciBusId_v2)) dlsym(lib, "nvmlDeviceGetHandleByPciBusId_v2");
+    auto state = (decltype(&nvmlDeviceGetNvLinkState)) dlsym(lib, "nvmlDeviceGetNvLinkState");
+    auto remote = (decltype(&nvmlDeviceGetNvLinkRemotePciInfo_v2)) dlsym(lib, "nvmlDeviceGetNvLinkRemotePciInfo_v2");
+    auto anc = (decltype(&nvmlDeviceGetTopologyCommonAncestor)) dlsym(lib, "nvmlDeviceGetTopologyCommonAncestor");
+    if (!init || !shut || !by_bus || !state || !remote || init() != NVML_SUCCESS) {
+        dlclose(lib);
+        return p;
+    }
+    p.nvml = true;
+    auto rc = [](nvmlReturn_t r) {
+        return r == NVML_SUCCESS ? topo::RC_OK
+               : r == NVML_ERROR_NOT_SUPPORTED || r == NVML_ERROR_INVALID_ARGUMENT ? topo::RC_ABSENT
+                                                                                    : topo::RC_ERR;
+    };
+    nvmlDevice_t dev[2] = {};
+    topo::Side* side[2] = {&p.a, &p.b};
+    for (int i = 0; i < 2; ++i) {
+        topo::Side& s = *side[i];
+        if (!s.bus[0]) continue;   // handle stays RC_ERR
+        s.handle = by_bus(s.bus, &dev[i]) == NVML_SUCCESS ? topo::RC_OK : topo::RC_ERR;
+        if (s.handle != topo::RC_OK) continue;
+        for (int l = 0; l < topo::NVL_MAX; ++l) {
+            topo::LinkRead& r = s.l[l];
+            nvmlEnableState_t st = NVML_FEATURE_DISABLED;
+            r.state = rc(state(dev[i], (unsigned) l, &st));
+            if (r.state != topo::RC_OK) continue;
+            r.active = st == NVML_FEATURE_ENABLED;
+            if (!r.active) continue;
+            nvmlPciInfo_t pi{};
+            r.remote = rc(remote(dev[i], (unsigned) l, &pi));
+            if (r.remote == topo::RC_OK) std::snprintf(r.bus, topo::BUS_LEN, "%.*s", topo::BUS_LEN - 1, pi.busId);
+        }
+    }
+    nvmlGpuTopologyLevel_t lv;
+    if (anc && p.a.handle == topo::RC_OK && p.b.handle == topo::RC_OK && anc(dev[0], dev[1], &lv) == NVML_SUCCESS)
+        p.anc = lv == NVML_TOPOLOGY_SINGLE || lv == NVML_TOPOLOGY_MULTIPLE ? topo::ANC_SWITCH
+                : lv == NVML_TOPOLOGY_HOSTBRIDGE                          ? topo::ANC_PHB
+                : lv == NVML_TOPOLOGY_NODE                                ? topo::ANC_NODE
+                : lv == NVML_TOPOLOGY_SYSTEM                              ? topo::ANC_SYS
+                                                                          : topo::ANC_UNKNOWN;
+    shut();
+    dlclose(lib);
+    return p;
+}
+
 // ------------------------------------------------------------------ one token through the model
 namespace pf {
 struct Reader;   // q4e_pf_read.cuh: a prompt but its last token in chunks
@@ -1283,15 +1342,31 @@ struct Engine {
         if (kc.mtp.kv2) v.push_back(kc.mtp.kv2);
         return v;
     }
-    // the exchange's places (q4e_topo.hpp): Q4E_XCHG names the legs that go card to card (the owner's setting a deployment; 5 Dec, the
-    // pair over NVLink: 8-byte words, the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); every other leg goes through
-    // page-locked host memory (the same bits)
+    // the exchange's places (q4e_topo.hpp): Q4E_XCHG names the legs that go card to card (5 Dec, the pair over NVLink: 8-byte words,
+    // the same bits, T 1 8.85 against 9.08 ms, T 3 13.51 / 13.96); every other leg goes through page-locked host memory (the same
+    // bits). An unset Q4E_XCHG is auto (pick_legs): two cards with an NVLink between them (probe_pair) card to card, else host
     void setup_exchange() {
         if (captured) throw std::runtime_error("q4e: setup_exchange after a capture (the graphs hold the exchange's pointers)");
         const size_t sb = (size_t) XR * TMAX * N * 4;   // a window's partials (the single-token kernels use the first N of a slot)
         const size_t s8 = (size_t) XR * TMAX * N * 8;   // its 8-byte words
         std::string err;
-        if (!topo::parse_legs(std::getenv("Q4E_XCHG"), nc, legs, err)) throw std::runtime_error("q4e: " + err);
+        const char* xe = std::getenv("Q4E_XCHG");
+        topo::Link l01 = topo::LINK_UNKNOWN;
+        if (topo::pick_probes(xe, nc)) {
+            const topo::PairProbe pp = probe_pair(k[0].dev, k[1].dev);
+            int nab = 0, nba = 0;
+            l01 = topo::classify(pp, &nab, &nba);
+            std::fprintf(stderr, "q4e: Q4E_XCHG unset: cards 0 and 1 (%s, %s) over %s%s (%d and %d active NVLinks to each other): %s\n",
+                         pp.a.bus[0] ? pp.a.bus : "?", pp.b.bus[0] ? pp.b.bus : "?", topo::link_name(l01),
+                         pp.nvml ? "" : " (NVML unavailable)", nab, nba,
+                         l01 == topo::LINK_NVLINK ? "the exchange card to card (auto)"
+                                                  : "the exchange through host memory (auto; Q4E_XCHG=p2p forces card to card)");
+        } else if (!xe && nc > 2) {
+            std::fprintf(stderr, "q4e: Q4E_XCHG unset, %d cards: the exchange through host memory (auto: card to card only for two)\n", nc);
+        }
+        bool autod = false;
+        if (!topo::pick_legs(xe, nc, l01, legs, autod, err)) throw std::runtime_error("q4e: " + err);
+        (void) autod;   // the log above names the auto choice
         for (int a = 0; a < nc; ++a)
             for (int b = a + 1; b < nc; ++b) {
                 if (!legs.leg_p2p(a, b)) continue;
