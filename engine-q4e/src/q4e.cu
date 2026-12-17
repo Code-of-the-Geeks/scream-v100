@@ -5,6 +5,7 @@
 //   - attention: query heads 8c..8c+7 and KV head c;
 //   - MoE: rows 256c..256c+255 of every expert's gate and up, the same columns of its down; the shared expert likewise;
 //   - the output head: vocabulary rows by halves.
+// Three cards load their parts of the map (whole experts a card) and stop at the MoE gate: this build computes the FF split only.
 // The token mixer's output projection and the MoE's down give each card a partial sum; the two are added on the host
 // (card 0's + card 1's, the same bits on both) and sent back. The hyper-connection mixers, the router and PLE run on
 // both cards on the full residual, so the two cards' residuals stay the same bits.
@@ -978,7 +979,8 @@ struct Engine {
     explicit Engine(const std::string& path) : g(path) {
         int visible = 0;
         CK(cudaGetDeviceCount(&visible));
-        check_card_count(visible);   // k[0], k[1] on CUDA ordinals 0 and 1: any other count is an error, not a silent pick
+        // cards k[0] .. k[nc - 1] on CUDA ordinals 0 .. nc - 1: 2 or 3 of them (shard::card_gate), any other count is an error, not a silent pick
+        if (const std::string ge = shard::card_gate(visible); !ge.empty()) throw std::runtime_error(ge);
         nc = visible;
         k.resize((size_t) nc);
         {
@@ -1028,6 +1030,8 @@ struct Engine {
             CK(cudaHostAlloc(&k[c].h_am, 8, cudaHostAllocDefault));
             CK(cudaHostAlloc(&k[c].h_pos, 4, cudaHostAllocDefault));
         }
+        // the MoE this build computes (the FF split): a map it does not compute stops here, before any token
+        if (const std::string me = shard::moe_gate(smap); !me.empty()) throw std::runtime_error(me);
         setup_exchange();
         alloc_kv();
         std::fprintf(stderr, "q4e: %d cards, exchange through %s, %s\n", nc,
