@@ -212,10 +212,34 @@ static void picks() {
     group("expert-parallel picks, combine order, shared once", r0, f0);
 }
 
+// ---------------------------------------------------------------- the drafter's vocabulary (S2)
+// load_drafter: card c's dout rows = the draft ids part(n, nc, c); its kernels take nd = their count (k_bk, k_w_argmax_p over
+// m_logits of TMAX x nd) and draft_of maps (card, index) back through the same ids
+static void drafter() {
+    const int r0 = runs, f0 = fails;
+    bool cover = true, halves = true;
+    for (int n : {1, 2, 3, 1000, 4099, 32768}) {
+        for (int nc : {2, 3}) {
+            int at = 0;
+            for (int c = 0; c < nc; ++c) {
+                const Range r = part(n, nc, c);
+                cover &= r.r0 == at;
+                at = r.end();
+                if (nc == 2) halves &= r.r0 == c * ((n + 1) / 2) && r.end() == std::min(n, (c + 1) * ((n + 1) / 2));
+            }
+            cover &= at == n;
+        }
+    }
+    expect(cover, "drafter: the cards' draft ids cover the draft vocabulary in card order (nd = part.n)");
+    expect(halves, "drafter: N=2 == the old (n + 1) / 2 halves");
+    group("drafter vocabulary", r0, f0);
+}
+
 int main() {
     widths2();
     widths3();
     picks();
+    drafter();
     std::printf("%d of %d checks passed\n", runs - fails, runs);
     return fails ? 1 : 0;
 }

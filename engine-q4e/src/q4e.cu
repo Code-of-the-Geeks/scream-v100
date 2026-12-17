@@ -4,7 +4,7 @@
 //   - GDN: value heads {8c..8c+7, 16+8c..16+8c+7} and key heads 8c..8c+7;
 //   - attention: query heads 8c..8c+7 and KV head c;
 //   - MoE: rows 256c..256c+255 of every expert's gate and up, the same columns of its down; the shared expert likewise;
-//   - the output head: vocabulary rows by halves.
+//   - the output head: vocabulary rows in card order (halves on two cards; the argmax bases and widths from the map).
 // Three cards hold whole experts (86 / 85 / 85, the full FF each; q4e_ep.cuh): every card routes over all experts, runs the
 // picks it holds and adds them in expert-index order; the shared expert is on every card and card 0 adds it.
 // The token mixer's output projection and the MoE's down give each card a partial sum; the cards' partials are added in card
@@ -807,7 +807,7 @@ void load_card(Card& k, const GgufMin& g) {
     k.sh_a = dalloc(k.w.shw); k.sh_b = dalloc(k.w.shw); k.sh_h = dalloc(k.w.shw); k.sh_y = dalloc(N); k.sh_g = dalloc(1);
     CK(cudaMalloc(&k.sel, TOPK * sizeof(int)));
     k.ple_k = dalloc(D); k.ple_kn = dalloc(D); k.ple_qn = dalloc(D); k.ple_v = dalloc(N); k.ple_g = dalloc(D); k.ple_gn = dalloc(D);
-    k.logits = dalloc(VOCAB / 2);
+    k.logits = dalloc(k.w.vn);   // its output rows (w.v0 ..)
     // the window's buffers
     k.w_emb = dalloc(TMAX * N); k.w_ple = dalloc(TMAX * N); k.w_res = dalloc(TMAX * D); k.w_sqp = dalloc(TMAX * 32);
     k.w_xn = dalloc(TMAX * D); k.w_li = dalloc(TMAX * (LR + HC)); k.w_lip = dalloc(HC * TMAX * (LR + HC)); k.w_rs = dalloc(TMAX * HC); k.w_mixed = dalloc(TMAX * N);
@@ -849,7 +849,7 @@ void load_card(Card& k, const GgufMin& g) {
     if (std::getenv("Q4E_SELDUMP")) CK(cudaMalloc(&k.w_seldump, (size_t) NL * TMAX * TOPK * sizeof(int)));
     k.w_pk = dalloc(TMAX * D); k.w_pkn = dalloc(TMAX * D); k.w_pqn = dalloc(TMAX * D); k.w_pv = dalloc(TMAX * N); k.w_pg = dalloc(TMAX * D);
     k.w_pgn = dalloc(TMAX * D);
-    k.w_logits = dalloc((size_t) TMAX * (VOCAB / 2)); k.w_am = dalloc(2 * TMAX);
+    k.w_logits = dalloc((size_t) TMAX * k.w.vn); k.w_am = dalloc(2 * TMAX);
     k.m_e = dalloc(TMAX * N); k.m_h = dalloc(TMAX * D); k.m_x = dalloc((size_t) HC * TMAX * 2 * N); k.m_out = dalloc(TMAX * D);
     k.m_am = dalloc(3 * TMAX);
     CK(cudaHostAlloc(&k.h_me, TMAX * N * 4, cudaHostAllocDefault));
@@ -1510,7 +1510,7 @@ struct Engine {
             hc_mix(kc, kc.head_norm, kc.head_down, kc.head_up);
             mark(kc, "hc_mix");
             mv(kc, kc.out, kc.mixed, kc.logits);
-            k_argmax<<<1, 1024, 0, kc.st>>>(kc.logits, VOCAB / 2, kc.c * (VOCAB / 2), kc.am);
+            k_argmax<<<1, 1024, 0, kc.st>>>(kc.logits, kc.w.vn, kc.w.v0, kc.am);
             mark(kc, "head");
             return;
         }
@@ -2109,7 +2109,7 @@ struct Engine {
         if (p == NPART - 1) {
             if (!skip("hc")) w_hc_mix(kc, kc.head_norm, kc.head_down, kc.head_up);
             mark(kc, "w_hc_mix");
-            const int M = VOCAB / 2;
+            const int M = kc.w.vn;   // the card's output rows, from w.v0
             if (skip("head")) return;
             if (s_T >= 3 && !off("bkexact"))   // 5 Dec: the exact T from 3 on (T 3 / 5 -0.07 / -0.2 ms); T 1 lost 0.09 ms with it
                 with_T([&](auto tt) {   // T exact: G x T sums a lane (Q4E_OFF=bkexact: room for 8)
@@ -2119,7 +2119,7 @@ struct Engine {
             else if (s_T && s_T <= 8)
                 k_bk<T_Q6_K, 4, 8><<<(M + 127) / 128, 256, 0, kc.st>>>(kc.out.d, kc.out.rb, N, kc.w_mixed, N, kc.w_logits, M, M, kc.d_T);
             else k_bk<T_Q6_K, 4><<<(M + 127) / 128, 256, 0, kc.st>>>(kc.out.d, kc.out.rb, N, kc.w_mixed, N, kc.w_logits, M, M, kc.d_T);
-            k_w_argmax<<<tg(), 1024, 0, kc.st>>>(kc.w_logits, M, M, kc.c * M, kc.w_am, kc.d_T);
+            k_w_argmax<<<tg(), 1024, 0, kc.st>>>(kc.w_logits, M, M, kc.w.v0, kc.w_am, kc.d_T);
             mark(kc, "w_head");
             return;
         }
@@ -3149,7 +3149,7 @@ struct Engine {
             }
             if (last) {
                 last->resize(VOCAB);
-                CK(cudaMemcpyAsync(last->data() + kc.c * (VOCAB / 2), kc.w_logits + (size_t) (T - 1) * (VOCAB / 2), (VOCAB / 2) * 4,
+                CK(cudaMemcpyAsync(last->data() + kc.w.v0, kc.w_logits + (size_t) (T - 1) * kc.w.vn, (size_t) kc.w.vn * 4,
                                    cudaMemcpyDeviceToHost, kc.st));
             }
         }
@@ -3441,7 +3441,7 @@ struct Engine {
             out->resize(VOCAB);
             for (auto& kc : k) {
                 CK(cudaSetDevice(kc.dev));
-                CK(cudaMemcpyAsync(out->data() + kc.c * (VOCAB / 2), kc.logits, (VOCAB / 2) * 4, cudaMemcpyDeviceToHost, kc.st));
+                CK(cudaMemcpyAsync(out->data() + kc.w.v0, kc.logits, (size_t) kc.w.vn * 4, cudaMemcpyDeviceToHost, kc.st));
             }
         }
         for (auto& kc : k) {
@@ -3814,7 +3814,7 @@ class Served : public ServeEngine {
         const int row = last_n == 0 ? lrow : last_n < 0 ? lrow0[es[p]] : es[p];
         for (auto& kc : en.k) {
             CK(cudaSetDevice(kc.dev));
-            CK(cudaMemcpy(lg.data() + kc.c * (VOCAB / 2), kc.w_logits + (size_t) row * (VOCAB / 2), (VOCAB / 2) * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(lg.data() + kc.w.v0, kc.w_logits + (size_t) row * kc.w.vn, (size_t) kc.w.vn * 4, cudaMemcpyDeviceToHost));
         }
         return lg.data();
     }
@@ -3996,7 +3996,7 @@ class Served : public ServeEngine {
     const float* logits(int r) override {
         for (auto& kc : en.k) {
             CK(cudaSetDevice(kc.dev));
-            CK(cudaMemcpy(lg.data() + kc.c * (VOCAB / 2), kc.w_logits + (size_t) (lrow + r) * (VOCAB / 2), (VOCAB / 2) * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(lg.data() + kc.w.v0, kc.w_logits + (size_t) (lrow + r) * kc.w.vn, (size_t) kc.w.vn * 4, cudaMemcpyDeviceToHost));
         }
         return lg.data();
     }
