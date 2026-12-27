@@ -320,6 +320,8 @@ struct Mtp {   // the MTP head (blk.40) on one card (phase 4): MQA (its own K/V)
     Mat16 eh;                                   // eh_proj [3072][6144]
     float *enorm = nullptr, *hnorm = nullptr, *shnorm = nullptr;
     float *me, *mx, *mcur, *mrt, *mres, *mcur2, *mfin, *mlog, *mam;   // a window's rows (TWMAX)
+    Mat16 few;                                  // M5N_MTP_TOKENS: the output matrix's rows of the common tokens (each card half of them), for the drafts
+    std::vector<int> ids;                       // ... and which tokens they are
     static constexpr int TAIL = 256;
     float* tail = nullptr;                      // the trunk's hidden rows of the last tail_n tokens of the prompt chunk read last
     int tail_n = 0;
@@ -812,6 +814,20 @@ static void load_mtp(Model& M, int c) {
     T.me = f((size_t) TWMAX * 2 * N), T.mx = f((size_t) TWMAX * N), T.mcur = f((size_t) TWMAX * N), T.mrt = f((size_t) TWMAX * N);
     T.mres = f((size_t) TWMAX * N), T.mcur2 = f((size_t) TWMAX * N), T.mfin = f((size_t) TWMAX * N), T.mlog = f(VH), T.mam = f(3);
     T.tail = f((size_t) Mtp::TAIL * N);
+    // 28 Dec: the whole output matrix (262,144 rows) was three quarters of a draft's cost. A draft may come from fewer tokens, for every one is verified:
+    // M5N_MTP_TOKENS=FILE, a bit a token (serve/mtp_tokens.bin, tools/mtp_tokens.py), and only their rows are read
+    if (const char* v = env("M5N_MTP_TOKENS"); v && *v && std::strcmp(v, "0")) {
+        std::ifstream in(v, std::ios::binary);
+        std::vector<char> bits((size_t) VOCAB / 8);
+        if (!in.read(bits.data(), (std::streamsize) bits.size())) throw std::runtime_error(std::string("m5n: M5N_MTP_TOKENS: cannot read ") + std::to_string(VOCAB / 8) + " bytes of " + v);
+        const GTensor& t = g.t("output.weight");
+        std::vector<Part> p;
+        for (int i = 0, n = 0; i < VOCAB; ++i)
+            if (bits[(size_t) i / 8] >> (i % 8) & 1 && n++ % NC == c) p.push_back(Part{&t, i, 1, 0, N}), T.ids.push_back(i);
+        if (T.ids.size() < 1024) throw std::runtime_error(std::string("m5n: M5N_MTP_TOKENS: fewer than 2,048 tokens in ") + v);
+        T.few = upmat(K, p);
+        if (c == 0) std::fprintf(stderr, "m5n: the MTP head drafts from %zu common tokens (%s)\n", 2 * T.ids.size(), v);
+    }
     T.on = true;
 }
 // card c's expert halves into page-locked RAM on its node (8 writer threads on the node)
@@ -1100,7 +1116,7 @@ struct Engine {
         const size_t sh = (size_t) 4 * T * m.cols;
         if (!mvs || sh > 49152) return false;
         auto g = [&](int r, int b) { return (m.rows + b / 32 * r - 1) / (b / 32 * r); };
-        if (mvs == 6 && (T == 1 ? m.rows == GROWS_C || m.rows == FDC || (m.rows == FSC && m.cols == N) || (m.rows == N && m.cols == GZ_C)
+        if (mvs == 6 && (T == 1 ? m.rows > 16384 || m.rows == GROWS_C || m.rows == FDC || (m.rows == FSC && m.cols == N) || (m.rows == N && m.cols == GZ_C)
                                 : m.rows >= 2048 && m.cols <= N)) {
             if (m.rows > 32768) k_mvTg<T, 1><<<112, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);   // (the head: 1298 / 1416 / 1294 -> 1062 / 1108 / 1192 us)
             else if (T <= 2) k_mvTg<T, 2><<<56 * mv_grid, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
@@ -4156,7 +4172,8 @@ struct Engine {
     float amm[NC][3] = {};   // the largest value, its token, log(sum of exp) of the card's half
     float mtp_p = 0.f;       // the last draft's probability by the head
     // the head over T rows at positions p0 ..: e = hembM rows, h = rows of stride ldh on this card; K/V rows of the head written; the
-    // last row's draft hidden in mtp.mfin row T - 1 and its greedy token in amm[c]
+    // last row's draft hidden in mtp.mfin and its greedy token in amm[c] (with M5N_MTP_TOKENS: its place in Mtp::ids). One layer: the rows before the
+    // last one are needed for their K/V only (28 Dec; until then all of them went through attention and experts)
     // kv: only the head's K/V rows (they depend on nothing behind its first product: ~0.1 ms for four rows)
     void mtp_window(int c, int p0, int T, const float* h, int ldh, bool kv = false) {
         Card& K = M.cards[c];
@@ -4174,36 +4191,36 @@ struct Engine {
             CK(cudaStreamSynchronize(K.st));
             return;
         }
-        if (b.router16.d) {
-#define M5N_RT(TT) k_mv_bf16x4T<TT><<<NE / 8, 256, 0, K.st>>>(b.router16.d, N, NE, Mt.mrt, W.rl)
-            if (T == 1) M5N_RT(1); else if (T == 2) M5N_RT(2); else if (T == 3) M5N_RT(3); else M5N_RT(4);
-#undef M5N_RT
-        } else
-            for (int t = 0; t < T; ++t) k_mv_f32<<<NE / 8, 256, N * 4, K.st>>>(b.router, N, NE, Mt.mrt + (size_t) t * N, W.rl + (size_t) t * NE);
+        const int T0 = T, q0 = p0;
+        const size_t L = (size_t) T - 1;
+        const float *mx = Mt.mx + L * N, *mcur = Mt.mcur + L * N, *mrt = Mt.mrt + L * N, *ay = W.ay + L * AROWS_C;
+        T = 1, p0 += (int) L;
+        if (b.router16.d) k_mv_bf16x4T<1><<<NE / 8, 256, 0, K.st>>>(b.router16.d, N, NE, mrt, W.rl);
+        else k_mv_f32<<<NE / 8, 256, N * 4, K.st>>>(b.router, N, NE, mrt, W.rl);
         k_router_T<<<T, NE, 0, K.st>>>(W.rl, b.rbias, M.wscale, W.sel, W.wsel);
         CK(cudaMemcpyAsync(W.hsel, W.sel, (size_t) T * TK * 4, cudaMemcpyDeviceToHost, K.st));
         CK(cudaEventRecord(K.evsel, K.st));
-        mvT(K, b.ldown, Mt.mrt, N, T, W.lat, LAT);
-        mvT(K, b.aw, Mt.mcur, N, T, W.ay, AROWS_C);
-        k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, nullptr);
+        mvT(K, b.ldown, mrt, N, T, W.lat, LAT);
+        mvT(K, b.aw, Mt.mcur, N, T0, W.ay, AROWS_C);
+        k_kv_T<<<T0, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, q0, nullptr);
         if (p0 + T <= ITOP)
-            k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(W.ay, b.K, b.V, nullptr, p0, 1.f / 16.f, W.ao);
+            k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(ay, b.K, b.V, nullptr, p0, 1.f / 16.f, W.ao);
         else
             for (int t = 0; t < T; ++t) {
                 const int n = p0 + t + 1;
                 const uint8_t* fl = nullptr;
                 if (n > ITOP) {
-                    k_layernorm<<<1, 1024, 0, K.st>>>(Mt.mcur + (size_t) t * N, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
+                    k_layernorm<<<1, 1024, 0, K.st>>>(mcur + (size_t) t * N, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
                     mv2(K, b.iqb, K.iqx, K.iq);
-                    k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, Mt.mcur + (size_t) t * N, K.iw);
+                    k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, mcur + (size_t) t * N, K.iw);
                     k_idx_score<<<(n + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, n, K.iscore);
                     topk_flags(K, n);
                     fl = K.iflag;
                 }
-                k_attn_f<<<QHC, HD, 0, K.st>>>(W.ay + (size_t) t * AROWS_C, b.K, b.V, n, fl, K.sc, M.ctx, 1.f / 16.f, W.ao + (size_t) t * QHC * HD);
+                k_attn_f<<<QHC, HD, 0, K.st>>>(ay + (size_t) t * AROWS_C, b.K, b.V, n, fl, K.sc, M.ctx, 1.f / 16.f, W.ao + (size_t) t * QHC * HD);
             }
         mvT(K, b.awo, W.ao, QHC * HD, T, W.part, N);
-        k_mtp_join<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, Mt.mx, Mt.mres, b.ffn_norm, Mt.mcur2, eps);   // res = x + attention
+        k_mtp_join<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, mx, Mt.mres, b.ffn_norm, Mt.mcur2, eps);   // res = x + attention
         k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
         mvT(K, b.su, Mt.mcur2, N, T, W.sh, FSC, 1);
         mvT(K, b.sd, W.sh, FSC, T, W.part, N);
@@ -4212,9 +4229,12 @@ struct Engine {
         mvT(K, b.lup, W.latn + LATC * c, LAT, T, W.part, N, 0, 1);
         k_mtp_join<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, Mt.mres, Mt.mx, Mt.shnorm, Mt.mfin, eps);   // out = res + MoE; fin = rms(out) norm
         k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
-        mv2(K, K.out, Mt.mfin + (size_t) (T - 1) * N, Mt.mlog);
-        argmax(K, Mt.mlog, VH * c, Mt.mam);
-        k_lse_p<<<AMB, 256, 0, K.st>>>(Mt.mlog, VH, Mt.mam, K.amp);
+        const bool few = Mt.few.rows > 0 && mtp_few;
+        const Mat16& out = few ? Mt.few : K.out;
+        mv2(K, out, Mt.mfin, Mt.mlog);
+        k_argmax_p<<<AMB, 256, 0, K.st>>>(Mt.mlog, out.rows, K.amp);
+        k_argmax_f<<<1, 32, 0, K.st>>>(K.amp, few ? 0 : VH * c, Mt.mam);
+        k_lse_p<<<AMB, 256, 0, K.st>>>(Mt.mlog, out.rows, Mt.mam, K.amp);
         k_lse_f<<<1, 32, 0, K.st>>>(K.amp, Mt.mam);
         CK(cudaMemcpyAsync(amm[c], Mt.mam, 12, cudaMemcpyDeviceToHost, K.st));
         CK(cudaStreamSynchronize(K.st));
@@ -4226,10 +4246,12 @@ struct Engine {
         g_pool.both([&](int c) { mtp_window(c, p0, T, hrow[c], ldh); });
         const float m = std::max(amm[0][0], amm[1][0]);
         mtp_p = 1.f / (std::exp(amm[0][2] - m) + std::exp(amm[1][2] - m));
-        return amm[0][0] >= amm[1][0] ? f2i(amm[0][1]) : f2i(amm[1][1]);
+        const int c = amm[0][0] >= amm[1][0] ? 0 : 1, i = f2i(amm[c][1]);
+        const Mtp& Mt = M.cards[c].mtp;
+        return Mt.few.rows > 0 && mtp_few ? Mt.ids[(size_t) i] : i;
     }
+    bool mtp_few = true;   // (M5N_SWEEP's mf=0: the whole vocabulary beside a loaded M5N_MTP_TOKENS)
     int mtp_n = 0;      // rows in the head's K/V
-    int mtp_last = 0;   // the fold's last row (where its draft hidden is) for the first mtp_more step
     // the head over T kept positions (etoks: the token after each; hrow: the trunk's hidden rows): d[0] = its draft. A full memory
     // keeps its last quarter
     void mtp_room(int T) {
@@ -4259,13 +4281,13 @@ struct Engine {
     int mtp_fold(const int* etoks, int T, const float* const* hrow, int ldh) {
         mtp_room(T);
         const int d = run_mtp(etoks, mtp_n, T, hrow, ldh);
-        mtp_n += T, mtp_last = T - 1;
+        mtp_n += T;
         return d;
     }
     // k drafts after a fold: d[0] = the fold's token, then the head on its own hidden, a token at a time (rows the next fold writes over)
     int mtp_step(int tok, int j) {   // draft j (1 ..) after draft j - 1 = tok
         const float* h[NC];
-        for (int c = 0; c < NC; ++c) h[c] = M.cards[c].mtp.mfin + (size_t) (j == 1 ? mtp_last : 0) * N;
+        for (int c = 0; c < NC; ++c) h[c] = M.cards[c].mtp.mfin;
         return run_mtp(&tok, mtp_n + j - 1, 1, h, N);
     }
     void mtp_more(int* d, int k, float* p = nullptr) {
@@ -4936,7 +4958,7 @@ struct M5nServe : q4e::ServeEngine {
     // (sure()): adv is what a run of the head has brought lately, in tokens, over what its own time costs. M5N_MTP_SURE=0: the counts alone, as before
     // The first c[] are what windows cost at the server's contexts: a prior that is too cheap offers drafts that do not pay in a first reply
     struct DraftPolicy {
-        double c[TWMAX + 1] = {0, 9.7, 13.1, 16.9, 20.3}, hit[17], all[17], mh[TWMAX], ma[TWMAX], fold = 1.5, step = 1.2;
+        double c[TWMAX + 1] = {0, 9.7, 13.1, 16.9, 20.3}, hit[17], all[17], mh[TWMAX], ma[TWMAX], fold = 0.75, step = 0.6;
         std::vector<int> last;
         size_t at = 0;
         int m = 0, T = 0, src = 0;        // the last window: its drafts' source (0 none, 1 lookup, 2 the head)
@@ -4963,7 +4985,7 @@ struct M5nServe : q4e::ServeEngine {
             const auto lg = [](double x) { x = std::min(1 - 1e-4, std::max(1e-4, x)); return std::log(x / (1 - x)); };
             return 1 / (1 + std::exp(-((j ? SURE[1][0] : SURE[0][0]) + (j ? SURE[1][1] : SURE[0][1]) * lg(p) + (j ? SURE[1][2] : SURE[0][2]) * lg(a_sure))));
         }
-        static constexpr double SURE[2][3] = {{-0.482, 0.659, 0.634}, {-0.758, 0.633, 0.451}};
+        static constexpr double SURE[2][3] = {{-0.42, 0.62, 0.65}, {-0.80, 0.73, 0.46}};
         std::vector<int> next(const std::vector<int>& ctx, int K, int rows, const std::function<double(int*, int, double*)>& head) {
             const double now = now_s() * 1e3;
             if (T > 0 && ctx.size() > at && ctx.size() <= at + last.size() + 1) {   // the window before this one: its time, its drafts
@@ -5070,7 +5092,8 @@ struct M5nServe : q4e::ServeEngine {
         const float* h[NC] = {mt_win ? M.cards[0].win.xa : M.cards[0].xa, mt_win ? M.cards[1].win.xa : M.cards[1].xa};
         if (mt_tail > 0) {   // (without a commit yet the draft comes from the prompt's last rows)
             const int m = mt_rows ? 0 : std::min(mt_tail, TWMAX), k = mt_tail - m;
-            const float* g[NC] = {M.cards[0].mtp.tail, M.cards[1].mtp.tail};
+            const size_t skip = (size_t) (M.cards[0].mtp.tail_n - mt_tail) * N;
+            const float* g[NC] = {M.cards[0].mtp.tail + skip, M.cards[1].mtp.tail + skip};
             const int* const next_tok = ctx.data() + mt_tail_at + 1;
             E.mtp_kv(next_tok, k, g, N);
             mt_tail = 0;
@@ -5346,7 +5369,13 @@ struct M5nServe : q4e::ServeEngine {
         dp.n_lk = dp.a_lk = dp.n_mt = dp.a_mt = dp.rounds = dp.n_hd = 0;
         mt_rows = mt_tail = 0, E.mtp_n = 0;   // the head's memory starts with the prompt's last rows
         if (const char* v = env("M5N_MTP_TAIL")) E.mtp_tail = atoi(v);
-        const auto tail_read = [&]() { if (mt_on && E.mtp_tail > 0) mt_tail = M.cards[0].mtp.tail_n, mt_tail_at = (int) toks.size() - mt_tail; };
+        const auto tail_read = [&]() {
+            if (!mt_on || E.mtp_tail <= 0) return;
+            mt_tail = M.cards[0].mtp.tail_n;
+            for (int k = 1; k < mt_tail; ++k)   // (a row goes with the token after it, and a picture's cells have no row in the token table: only what is behind the last picture)
+                if (toks[toks.size() - (size_t) k] >= q4e::IMAGE_TOK) mt_tail = k;
+            mt_tail_at = (int) toks.size() - mt_tail;
+        };
         ReadPower::Hold power_hold(n);   // M5N_READ_POWER: the higher limit while a long read runs (q4e's)
         int next = -1;
         const int TC = M.cards[0].pf.TCm;
@@ -5899,6 +5928,7 @@ int main(int argc, char** argv) {
                     else if (k == "pp") E.lm_pipe = atoi(v.c_str());
                     else if (k == "lt") E.lm_tail = atoi(v.c_str());
                     else if (k == "pz") E.pf_zero = atoi(v.c_str());
+                    else if (k == "mf") E.mtp_few = atoi(v.c_str()) != 0;
                     else if (k == "mt") E.mtp_tail = atoi(v.c_str());
                     else if (k == "mk") mtpk = std::min(TWMAX - 1, std::max(0, atoi(v.c_str()))), wT = mtpk + 1;   // (M5N_MTP_K for this run on)
                     else if (k == "wo") E.wovl = atoi(v.c_str());
