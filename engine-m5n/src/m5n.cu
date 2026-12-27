@@ -930,7 +930,7 @@ static void load_mtp(Model& M, int c) {
     T.shnorm = upf(K, g.t(bn(il, "nextn.shared_head_norm.weight")));
     auto f = [&](size_t n) { return zeros(K, n); };
     T.me = f((size_t) TWMAX * 2 * N), T.mx = f((size_t) TWMAX * N), T.mcur = f((size_t) TWMAX * N), T.mrt = f((size_t) TWMAX * N);
-    T.mres = f((size_t) TWMAX * N), T.mcur2 = f((size_t) TWMAX * N), T.mfin = f((size_t) TWMAX * N), T.mlog = f(VH), T.mam = f(2);
+    T.mres = f((size_t) TWMAX * N), T.mcur2 = f((size_t) TWMAX * N), T.mfin = f((size_t) TWMAX * N), T.mlog = f(VH), T.mam = f(3);
     T.on = true;
 }
 // card c's expert halves into page-locked RAM on its node (8 writer threads on the node)
@@ -4302,7 +4302,8 @@ struct Engine {
 
     // ================================================================== phase 4: the MTP head's drafts
     float* hembM = nullptr;   // page-locked [TWMAX][N]: the head's token embeddings
-    float amm[NC][2] = {};
+    float amm[NC][3] = {};   // the largest value, its token, log(sum of exp) of the card's half
+    float mtp_p = 0.f;       // the last draft's probability by the head
     // the head over T rows at positions p0 ..: e = hembM rows, h = rows of stride ldh on this card; K/V rows of the head written; the
     // last row's draft hidden in mtp.mfin row T - 1 and its greedy token in amm[c]
     void mtp_window(int c, int p0, int T, const float* h, int ldh) {
@@ -4355,7 +4356,9 @@ struct Engine {
         k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
         mv2(K, K.out, Mt.mfin + (size_t) (T - 1) * N, Mt.mlog);
         argmax(K, Mt.mlog, VH * c, Mt.mam);
-        CK(cudaMemcpyAsync(amm[c], Mt.mam, 8, cudaMemcpyDeviceToHost, K.st));
+        k_lse_p<<<AMB, 256, 0, K.st>>>(Mt.mlog, VH, Mt.mam, K.amp);
+        k_lse_f<<<1, 32, 0, K.st>>>(K.amp, Mt.mam);
+        CK(cudaMemcpyAsync(amm[c], Mt.mam, 12, cudaMemcpyDeviceToHost, K.st));
         CK(cudaStreamSynchronize(K.st));
         dn_settle(K);
     }
@@ -4363,6 +4366,8 @@ struct Engine {
     int run_mtp(const int* etoks, int p0, int T, const float* const* hrow, int ldh) {
         for (int t = 0; t < T; ++t) M.emb_f32(etoks[t], hembM + (size_t) t * N);
         g_pool.both([&](int c) { mtp_window(c, p0, T, hrow[c], ldh); });
+        const float m = std::max(amm[0][0], amm[1][0]);
+        mtp_p = 1.f / (std::exp(amm[0][2] - m) + std::exp(amm[1][2] - m));
         return amm[0][0] >= amm[1][0] ? f2i(amm[0][1]) : f2i(amm[1][1]);
     }
     int mtp_n = 0;      // rows in the head's K/V
@@ -4387,11 +4392,16 @@ struct Engine {
         return d;
     }
     // k drafts after a fold: d[0] = the fold's token, then the head on its own hidden, a token at a time (rows the next fold writes over)
-    void mtp_more(int* d, int k) {
+    int mtp_step(int tok, int j) {   // draft j (1 ..) after draft j - 1 = tok
+        const float* h[NC];
+        for (int c = 0; c < NC; ++c) h[c] = M.cards[c].mtp.mfin + (size_t) (j == 1 ? mtp_last : 0) * N;
+        return run_mtp(&tok, mtp_n + j - 1, 1, h, N);
+    }
+    void mtp_more(int* d, int k, float* p = nullptr) {
+        if (p) p[0] = mtp_p;
         for (int j = 1; j < k; ++j) {
-            const float* h[NC];
-            for (int c = 0; c < NC; ++c) h[c] = M.cards[c].mtp.mfin + (size_t) (j == 1 ? mtp_last : 0) * N;
-            d[j] = run_mtp(&d[j - 1], mtp_n + j - 1, 1, h, N);
+            d[j] = mtp_step(d[j - 1], j);
+            if (p) p[j] = mtp_p;
         }
     }
 
@@ -5051,14 +5061,19 @@ struct M5nServe : q4e::ServeEngine {
     // window of T tokens costs c[T] ms and the head fold + (k - 1) step ms for k drafts (measured as the reply runs); a lookup draft
     // that continues a match of m tokens stands with the chance hit[m] / all[m], the head's draft j with mh[j] / ma[j] (counted as
     // the reply runs, from a prior). Taken is what gives the most tokens a ms, often nothing; a head that does not pay rests, and is
-    // tried again for a few rounds after 32, 64, .. 512 tokens. The written tokens are the same whatever is offered
+    // tried again for a few rounds after 32, 64, .. 512 tokens. The written tokens are the same whatever is offered.
+    // 27 Dec night: the head says how sure it is of a draft (mtp_p), and only a draft that is worth its place in a window is offered
+    // (sure()): adv is what a run of the head has brought lately, in tokens, over what its own time costs. M5N_MTP_SURE=0: the counts alone, as before
     // The first c[] are what windows cost at the server's contexts: a prior that is too cheap offers drafts that do not pay in a first reply
     struct DraftPolicy {
-        double c[TWMAX + 1] = {0, 11.2, 15.5, 20, 24}, hit[17], all[17], mh[TWMAX], ma[TWMAX], fold = 1.5, step = 1.3;
+        double c[TWMAX + 1] = {0, 9.7, 13.1, 16.9, 20.3}, hit[17], all[17], mh[TWMAX], ma[TWMAX], fold = 1.5, step = 1.2;
         std::vector<int> last;
         size_t at = 0;
         int m = 0, T = 0, src = 0;        // the last window: its drafts' source (0 none, 1 lookup, 2 the head)
         double t0 = 0;
+        double adv = 0, a_sure = 0;       // (a_sure: how often the head's first draft stood lately, 0 .. 1)
+        int sure_on = 1;
+        long n_hd = 0;                    // runs of the head
         int probe = 0, wait = 32;         // rounds the head is tried for whatever its record; the rest after a try that failed
         size_t next_try = 0;
         long n_lk = 0, a_lk = 0, n_mt = 0, a_mt = 0, rounds = 0;
@@ -5070,8 +5085,16 @@ struct M5nServe : q4e::ServeEngine {
         void start() {   // a new reply: the head's record starts from the prior, a first try right away
             for (int i = 0; i < TWMAX; ++i) ma[i] = 4, mh[i] = 4 * 0.55;
             probe = 8, wait = 32, next_try = 0, T = 0;
+            adv = 0.1, a_sure = 0.6;
+            if (const char* v = env("M5N_MTP_SURE")) sure_on = atoi(v);
         }
-        std::vector<int> next(const std::vector<int>& ctx, int K, int rows, const std::function<void(int*, int, double*)>& head) {
+        // the chance that the head's draft j stands (those before it stood), from its own probability and the reply so far (tools/fit_sure.py)
+        double sure(int j, double p) const {
+            const auto lg = [](double x) { x = std::min(1 - 1e-4, std::max(1e-4, x)); return std::log(x / (1 - x)); };
+            return 1 / (1 + std::exp(-((j ? SURE[1][0] : SURE[0][0]) + (j ? SURE[1][1] : SURE[0][1]) * lg(p) + (j ? SURE[1][2] : SURE[0][2]) * lg(a_sure))));
+        }
+        static constexpr double SURE[2][3] = {{-0.482, 0.659, 0.634}, {-0.758, 0.633, 0.451}};
+        std::vector<int> next(const std::vector<int>& ctx, int K, int rows, const std::function<double(int*, int, double*)>& head) {
             const double now = now_s() * 1e3;
             if (T > 0 && ctx.size() > at && ctx.size() <= at + last.size() + 1) {   // the window before this one: its time, its drafts
                 const double dt = now - t0;
@@ -5081,8 +5104,10 @@ struct M5nServe : q4e::ServeEngine {
                     if (src == 1) {
                         const int b = bk(m + i);
                         all[b] = all[b] * 0.98 + 1, hit[b] = hit[b] * 0.98 + (i < a ? 1 : 0);
-                    } else
+                    } else {
                         ma[i] = ma[i] * 0.93 + 1, mh[i] = mh[i] * 0.93 + (i < a ? 1 : 0);
+                        if (i == 0) a_sure += 0.05 * ((a > 0 ? 1 : 0) - a_sure);
+                    }
                 }
                 if (src == 1) n_lk += (long) last.size(), a_lk += a;
                 if (src == 2) n_mt += (long) last.size(), a_mt += a;
@@ -5100,7 +5125,35 @@ struct M5nServe : q4e::ServeEngine {
             }
             d.resize((size_t) best);
             src = best ? 1 : 0;
-            if (rows > 0 && K > 0) {
+            if (rows > 0 && K > 0 && sure_on) {
+                // worth a run: its record (in tokens) against the lookup's draft, or while it is on probe
+                const double lk = best ? r * c[best + 1] - r1 * c[best + 1] : 0;
+                bool run = adv > lk;
+                if (run) wait = 32;
+                else if (!best && probe > 0) {
+                    run = true;
+                    if (--probe == 0) next_try = ctx.size() + (size_t) wait, wait = std::min(2 * wait, 512);
+                } else if (!best && ctx.size() >= next_try) probe = 7, run = true;
+                if (run) {
+                    double t[2] = {}, q = 0, v = 0, top = 0;
+                    int take = 0;
+                    d.assign((size_t) std::min(K, TWMAX - 1), 0);
+                    q = sure(0, head(d.data(), 0, t)), ++n_hd;
+                    fold += 0.05 * (std::min(t[0], 3 * fold) - fold);
+                    double ch = q, spent = 0;
+                    v = ch - r1 * (c[2] - c[1]);
+                    if (v > 0) top = v, take = 1;
+                    for (int j = 1; j < (int) d.size() && take == j; ++j) {   // one more draft: only when a likely one would pay for the head's next step as well
+                        if (ch * std::max(0.0, sure(j, 0.95)) - r1 * (c[j + 2] - c[j + 1] + step) <= 0) break;
+                        ch *= sure(j, head(d.data(), j, t)), spent += r1 * step;
+                        step += 0.05 * (std::min(t[1], 3 * step) - step);
+                        v = v + ch - r1 * (c[j + 2] - c[j + 1]);
+                        if (v > top) top = v, take = j + 1;
+                    }
+                    adv += 0.1 * (top - spent - r1 * fold - adv);
+                    d.resize((size_t) take), best = take, src = take ? 2 : 0;
+                }
+            } else if (rows > 0 && K > 0) {
                 int bm = 0;
                 double rm = r;
                 e = ch = 1;
@@ -5119,7 +5172,10 @@ struct M5nServe : q4e::ServeEngine {
                 if (bm > 0) {
                     double t[2] = {};
                     d.assign((size_t) bm, 0);
-                    head(d.data(), bm, t);
+                    head(d.data(), 0, t);
+                    double t1 = 0;
+                    for (int j = 1; j < bm; ++j) head(d.data(), j, t), t1 += t[1];
+                    t[1] = t1;
                     fold += 0.05 * (std::min(t[0], 3 * fold) - fold);
                     if (bm > 1) step += 0.05 * (std::min(t[1] / (bm - 1), 3 * step) - step);
                     best = bm, src = 2;
@@ -5132,20 +5188,24 @@ struct M5nServe : q4e::ServeEngine {
     int mt_rows = 0;       // the trunk's hidden rows of the last commit, not read by the head yet
     bool mt_win = false;   // ... in the window's rows (else the one-token path's)
     bool mt_on = false;
-    // k drafts of the MTP head: it reads the last commit's rows with the tokens after them (the end of ctx), then goes on by itself
-    void head_drafts(const std::vector<int>& ctx, int* d, int k, double* t) {
-        const float* h[NC] = {mt_win ? M.cards[0].win.xa : M.cards[0].xa, mt_win ? M.cards[1].win.xa : M.cards[1].xa};
+    // draft j of the MTP head and how sure it is: for j = 0 it reads the last commit's rows with the tokens after them (the end of ctx), then it goes on by itself
+    double head_draft(const std::vector<int>& ctx, int* d, int j, double* t) {
         const double t0 = now_s();
+        if (j) {
+            d[j] = E.mtp_step(d[j - 1], j);
+            t[1] = (now_s() - t0) * 1e3;
+            return E.mtp_p;
+        }
+        const float* h[NC] = {mt_win ? M.cards[0].win.xa : M.cards[0].xa, mt_win ? M.cards[1].win.xa : M.cards[1].xa};
         d[0] = E.mtp_fold(ctx.data() + ctx.size() - (size_t) mt_rows, mt_rows, h, N);
-        const double t1 = now_s();
-        E.mtp_more(d, k);
-        t[0] = (t1 - t0) * 1e3, t[1] = (now_s() - t1) * 1e3;
+        t[0] = (now_s() - t0) * 1e3;
         mt_rows = 0;
+        return E.mtp_p;
     }
     std::function<std::vector<int>(const std::vector<int>&, int)> own_drafts(int lookup) override {
         if (wmax < 2 || (env("M5N_LOOKUP_POLICY") && atoi(env("M5N_LOOKUP_POLICY")) == 0)) return nullptr;
         return [this, lookup](const std::vector<int>& ctx, int room) {
-            return dp.next(ctx, std::min({lookup, room, wmax - 1}), mt_on ? mt_rows : 0, [&](int* d, int k, double* t) { head_drafts(ctx, d, k, t); });
+            return dp.next(ctx, std::min({lookup, room, wmax - 1}), mt_on ? mt_rows : 0, [&](int* d, int j, double* t) { return head_draft(ctx, d, j, t); });
         };
     }
     const std::vector<int>& tokens() const override { return toks; }
@@ -5396,11 +5456,11 @@ struct M5nServe : q4e::ServeEngine {
                 engine_env(E), live_env();
             }
         if (dp.rounds)
-            std::fprintf(stderr, "m5n serve: drafts of the last reply: %ld rounds; from the conversation %ld of %ld stood, from the MTP head %ld of %ld; "
+            std::fprintf(stderr, "m5n serve: drafts of the last reply: %ld rounds; from the conversation %ld of %ld stood, from the MTP head %ld of %ld in %ld runs; "
                                  "a window of 1-4 tokens %.1f %.1f %.1f %.1f ms, the head %.1f + %.1f ms\n",
-                         dp.rounds, dp.a_lk, dp.n_lk, dp.a_mt, dp.n_mt, dp.c[1], dp.c[2], dp.c[3], dp.c[4], dp.fold, dp.step);
+                         dp.rounds, dp.a_lk, dp.n_lk, dp.a_mt, dp.n_mt, dp.n_hd, dp.c[1], dp.c[2], dp.c[3], dp.c[4], dp.fold, dp.step);
         dp.start();
-        dp.n_lk = dp.a_lk = dp.n_mt = dp.a_mt = dp.rounds = 0;
+        dp.n_lk = dp.a_lk = dp.n_mt = dp.a_mt = dp.rounds = dp.n_hd = 0;
         mt_rows = 0, E.mtp_n = 0;   // the head's memory starts with the reply
         ReadPower::Hold power_hold(n);   // M5N_READ_POWER: the higher limit while a long read runs (q4e's)
         int next = -1;
@@ -5480,7 +5540,7 @@ struct M5nServe : q4e::ServeEngine {
                 continue;
             }
             if (pos >= ctx) throw std::runtime_error("the prompt is longer than the context");
-            if (rwin && wmax > 1 && !mt_on && n - i > 1 && E.imgs.empty()) {   // 27 Dec: a few tokens as the reply's verify windows read them (4 in ~21 ms, one 9)
+            if (rwin && wmax > 1 && n - i > 1 && E.imgs.empty()) {   // 27 Dec: a few tokens as the reply's verify windows read them (4 in ~21 ms, one 9)
                 const int m = std::min({n - i, wmax, ctx - pos});
                 int nx[TWMAX];
                 E.kv_have = pos, E.kv_need(pos + m);
@@ -5749,6 +5809,8 @@ int main(int argc, char** argv) {
     int mtpk = env("M5N_MTP_K") ? std::min(TWMAX - 1, std::max(0, atoi(env("M5N_MTP_K")))) : 0;   // MTP drafts a window (phase 4)
     if (mtpk > 0) wT = mtpk + 1;
     int drafts[TWMAX] = {}, nd = 0;   // the head's drafts for the next window
+    float dprob[TWMAX] = {};          // ... and how sure it is of them (M5N_MTP_TRACE=FILE: run, their probabilities, how many stood)
+    FILE* ftr = env("M5N_MTP_TRACE") ? std::fopen(env("M5N_MTP_TRACE"), "w") : nullptr;
     mtp_beside(model);
     Model M(model);
     load_model(M, ctx, slots, 0, chunk, wT > 1);
@@ -6073,7 +6135,7 @@ int main(int argc, char** argv) {
                 const int d0 = E.mtp_fold(&e, 1, h, N);
                 if (pos == (int) toks.size() - 1) {   // the fold of the prompt's last position: the first drafts
                     drafts[0] = d0;
-                    E.mtp_more(drafts, mtpk);
+                    E.mtp_more(drafts, mtpk, dprob);
                     nd = mtpk;
                 }
             }
@@ -6111,6 +6173,11 @@ int main(int argc, char** argv) {
                 const double t2 = now_s();
                 tw += t2 - t1;
                 for (int i = 1; i < T; ++i) off[i] += a >= i - 1, stood[i] += a >= i;
+                if (ftr && mtpk > 0) {
+                    std::fprintf(ftr, "%zu %d", rep, a);
+                    for (int i = 1; i < T; ++i) std::fprintf(ftr, " %.5f", dprob[i - 1]);
+                    std::fprintf(ftr, "\n");
+                }
                 if (fgen)
                     for (int i = 0; i <= a; ++i) {
                         E.window_logits(i);
@@ -6123,7 +6190,7 @@ int main(int argc, char** argv) {
                     const float* h[NC] = {M.cards[0].win.xa, M.cards[1].win.xa};
                     const double t3 = now_s();
                     drafts[0] = E.mtp_fold(et, a + 1, h, N);
-                    E.mtp_more(drafts, mtpk);
+                    E.mtp_more(drafts, mtpk, dprob);
                     nd = mtpk;
                     th += now_s() - t3;
                 }
@@ -6131,6 +6198,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i <= a && (int) outt.size() < gen; ++i) outt.push_back(nx[i]);
                 cur = nx[a];
             }
+            if (ftr) std::fflush(ftr);
             std::fprintf(stderr, "m5n: windows of %d: %d rounds, %d drafts accepted (%.2f tokens a round); window %.2f ms, head %.2f ms a round; standing", wT, rounds,
                          acc, (double) (acc + rounds) / std::max(1, rounds), tw * 1e3 / std::max(1, rounds), th * 1e3 / std::max(1, rounds));
             for (int i = 1; i < wT; ++i) std::fprintf(stderr, " %d of %d", stood[i], off[i]);

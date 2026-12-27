@@ -575,4 +575,30 @@ __global__ void __launch_bounds__(256, 2) k_exp_dnc_W(PfExp E, const PfTile* __r
         for (int m = 0; m < M; ++m) ey[(size_t) row[m] * LAT + 128 * g + threadIdx.x] = r[m] * wsel[row[m]];
 }
 
+// 27 Dec night: how sure the MTP head is of its draft. AMB blocks add up exp(l - max) over a card's half of the logits, one warp adds the
+// AMB sums: out[2] = log(sum of exp) of the half. The host puts the two halves together: p = 1 / (exp(o0 - max) + exp(o1 - max))
+__global__ void __launch_bounds__(256) k_lse_p(const float* __restrict__ l, int n, const float* __restrict__ am, float* __restrict__ part) {
+    __shared__ float bv[8];
+    const int per = (n + AMB - 1) / AMB, i0 = blockIdx.x * per, i1 = min(n, i0 + per);
+    const float m = am[0];
+    float v = 0.f;
+    for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x) {
+        const float d = l[i] - m;
+        if (d > -30.f) v += expf(d);
+    }
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) bv[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i) v += bv[i];
+        part[blockIdx.x] = v;
+    }
+}
+__global__ void k_lse_f(const float* __restrict__ part, float* __restrict__ out) {
+    float v = part[threadIdx.x];
+    for (int j = (int) threadIdx.x + 32; j < AMB; j += 32) v += part[j];
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (threadIdx.x == 0) out[2] = out[0] + logf(v);
+}
+
 }  // namespace m5n
