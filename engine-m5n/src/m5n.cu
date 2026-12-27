@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -113,6 +114,44 @@ static void bind_node(int c) {
         if (*p == ',') ++p;
     }
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}
+
+// 27 Dec night: what this thread allocates while a NodeRam lives comes from card c's node. A bound thread alone does not do it: when the node's
+// free memory is small (the page cache holds the rest), Linux takes the other node's instead of giving cache back, a card then copies a part of its
+// experts across both processors, and a long prompt was read up to 8 % slower, another part after every load. Bound strictly (MPOL_BIND), the
+// kernel gives the node's cache back first; done only when the node's free and cached memory hold the bytes and 3 GiB more. M5N_NUMA_STRICT=0: as before
+struct NodeRam {
+    bool on = false;
+    NodeRam(int c, size_t bytes) {
+        const int n = card_node(c);
+        if (n < 0 || n > 62 || env("M5N_NUMA_OFF") || (env("M5N_NUMA_STRICT") && !atoi(env("M5N_NUMA_STRICT")))) return;
+        FILE* f = std::fopen(("/sys/devices/system/node/node" + std::to_string(n) + "/meminfo").c_str(), "r");
+        if (!f) return;
+        char l[256], k[64];
+        size_t have = 0, v = 0;
+        while (std::fgets(l, sizeof l, f))
+            if (std::sscanf(l, "Node %*d %63s %zu", k, &v) == 2 && (!std::strcmp(k, "MemFree:") || !std::strcmp(k, "Active(file):") || !std::strcmp(k, "Inactive(file):"))) have += v * 1024;
+        std::fclose(f);
+        if (have < bytes + ((size_t) 3 << 30)) {
+            std::fprintf(stderr, "m5n: card %d: node %d has %.1f GiB free or cached, not enough for %.1f GiB: a part may lie on the other node\n", c, n, have / 1073741824.0, bytes / 1073741824.0);
+            return;
+        }
+        const unsigned long mask = 1ul << n;
+        on = syscall(SYS_set_mempolicy, 2 /* MPOL_BIND */, &mask, 64ul) == 0;
+    }
+    ~NodeRam() { if (on) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0ul); }
+};
+// how much of p[0 .. bytes) lies on card c's node, from 4,096 of its pages (-1: not known)
+static double node_share(int c, const void* p, size_t bytes) {
+    const int n = card_node(c);
+    if (n < 0 || !bytes) return -1;
+    std::vector<void*> a(4096);
+    std::vector<int> st(a.size(), -1);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = (void*) (((uintptr_t) p + bytes / a.size() * i) & ~(uintptr_t) 4095);
+    if (syscall(SYS_move_pages, 0, (unsigned long) a.size(), a.data(), nullptr, st.data(), 0) != 0) return -1;
+    size_t in = 0, all = 0;
+    for (const int x : st) all += x >= 0, in += x == n;
+    return all ? (double) in / all : -1;
 }
 
 // 20 Dec (evening): card 1's work on one thread that lives as long as the program, bound to its node once, instead of a new
@@ -291,6 +330,9 @@ struct Mtp {   // the MTP head (blk.40) on one card (phase 4): MQA (its own K/V)
     Mat16 eh;                                   // eh_proj [3072][6144]
     float *enorm = nullptr, *hnorm = nullptr, *shnorm = nullptr;
     float *me, *mx, *mcur, *mrt, *mres, *mcur2, *mfin, *mlog, *mam;   // a window's rows (TWMAX)
+    static constexpr int TAIL = 256;
+    float* tail = nullptr;                      // the trunk's hidden rows of the last tail_n tokens of the prompt chunk read last
+    int tail_n = 0;
 };
 
 struct Card {
@@ -931,6 +973,7 @@ static void load_mtp(Model& M, int c) {
     auto f = [&](size_t n) { return zeros(K, n); };
     T.me = f((size_t) TWMAX * 2 * N), T.mx = f((size_t) TWMAX * N), T.mcur = f((size_t) TWMAX * N), T.mrt = f((size_t) TWMAX * N);
     T.mres = f((size_t) TWMAX * N), T.mcur2 = f((size_t) TWMAX * N), T.mfin = f((size_t) TWMAX * N), T.mlog = f(VH), T.mam = f(3);
+    T.tail = f((size_t) Mtp::TAIL * N);
     T.on = true;
 }
 // card c's expert halves into page-locked RAM on its node (8 writer threads on the node)
@@ -940,7 +983,11 @@ static void load_experts(Model& M, int c) {
     if (M.mtp_il >= 0) eb.push_back(M.mtp_il);
     if (const char* v = env("M5N_DNCOL")) g_dnc = atoi(v) != 0;
     const size_t per = eb.size() * NE * HALF_EXP;
-    CK(cudaHostAlloc((void**) &K.hexp, per, cudaHostAllocPortable));
+    {
+        const NodeRam local(c, per);
+        CK(cudaHostAlloc((void**) &K.hexp, per, cudaHostAllocPortable));
+    }
+    if (const double q = node_share(c, K.hexp, per); q >= 0) std::fprintf(stderr, "m5n: card %d: %.1f GiB of experts in RAM, %.0f %% of them on its own node\n", c, per / 1073741824.0, 100 * q);
     std::vector<std::thread> th;
     const int NW = 8;
     for (int w = 0; w < NW; ++w)
@@ -2941,8 +2988,13 @@ struct Engine {
         if (K.B[0].moe) k_hc_read_T<<<T, 1024, 0, K.st>>>(st, HcRd{K.B[0].hcm_r, K.B[0].pre_norm, xr}, eps);
     }
     // the head over a chunk's last row of xa: the logits and the greedy next token (am[c])
+    int mtp_tail = 64;   // M5N_MTP_TAIL: so many of a prompt's last tokens go into the MTP head's memory (0: it starts with the reply)
     void chunk_head(Card& K, const float* xa, int T) {
         const int c = K.c;
+        if (K.mtp.on && mtp_tail > 0) {
+            K.mtp.tail_n = std::min(T, std::min(mtp_tail, (int) Mtp::TAIL));
+            CK(cudaMemcpyAsync(K.mtp.tail, xa + (size_t) (T - K.mtp.tail_n) * N, (size_t) K.mtp.tail_n * N * 4, cudaMemcpyDeviceToDevice, K.st));
+        }
         mv2(K, K.out, xa + (size_t) (T - 1) * N, K.logits);
         argmax(K, K.logits, VH * c, K.am);
         CK(cudaMemcpyAsync(am[c], K.am, 8, cudaMemcpyDeviceToHost, K.st));
@@ -4306,7 +4358,8 @@ struct Engine {
     float mtp_p = 0.f;       // the last draft's probability by the head
     // the head over T rows at positions p0 ..: e = hembM rows, h = rows of stride ldh on this card; K/V rows of the head written; the
     // last row's draft hidden in mtp.mfin row T - 1 and its greedy token in amm[c]
-    void mtp_window(int c, int p0, int T, const float* h, int ldh) {
+    // kv: only the head's K/V rows (they depend on nothing behind its first product: ~0.1 ms for four rows)
+    void mtp_window(int c, int p0, int T, const float* h, int ldh, bool kv = false) {
         Card& K = M.cards[c];
         Win& W = K.win;
         Mtp& Mt = K.mtp;
@@ -4316,6 +4369,12 @@ struct Engine {
         k_mtp_in<<<T, 1024, 0, K.st>>>(hembM, h, ldh, Mt.enorm, Mt.hnorm, Mt.me, eps);
         mvT(K, Mt.eh, Mt.me, 2 * N, T, Mt.mx, N);
         k_norm2_T<<<T, 1024, 0, K.st>>>(Mt.mx, b.attn_norm, Mt.mcur, b.pre_norm, Mt.mrt, eps);
+        if (kv) {
+            mvT(K, b.aw, Mt.mcur, N, T, W.ay, AROWS_C);
+            k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0, nullptr);
+            CK(cudaStreamSynchronize(K.st));
+            return;
+        }
         if (b.router16.d) {
 #define M5N_RT(TT) k_mv_bf16x4T<TT><<<NE / 8, 256, 0, K.st>>>(b.router16.d, N, NE, Mt.mrt, W.rl)
             if (T == 1) M5N_RT(1); else if (T == 2) M5N_RT(2); else if (T == 3) M5N_RT(3); else M5N_RT(4);
@@ -4374,7 +4433,7 @@ struct Engine {
     int mtp_last = 0;   // the fold's last row (where its draft hidden is) for the first mtp_more step
     // the head over T kept positions (etoks: the token after each; hrow: the trunk's hidden rows): d[0] = its draft. A full memory
     // keeps its last quarter
-    int mtp_fold(const int* etoks, int T, const float* const* hrow, int ldh) {
+    void mtp_room(int T) {
         if (mtp_n + T + TWMAX > M.mtp_rows) {
             const int keep = std::min(mtp_n, M.mtp_rows / 4), at = mtp_n - keep;
             for (int c = 0; c < NC && at >= keep; ++c) {
@@ -4387,6 +4446,19 @@ struct Engine {
             }
             mtp_n = at >= keep ? keep : 0;
         }
+    }
+    // T rows into the head's memory only, without a draft
+    void mtp_kv(const int* etoks, int T, const float* const* hrow, int ldh) {
+        for (int i = 0, n; i < T; i += n) {
+            n = std::min(T - i, TWMAX);
+            mtp_room(n);
+            for (int t = 0; t < n; ++t) M.emb_f32(etoks[i + t], hembM + (size_t) t * N);
+            g_pool.both([&](int c) { mtp_window(c, mtp_n, n, hrow[c] + (size_t) i * ldh, ldh, true); });
+            mtp_n += n;
+        }
+    }
+    int mtp_fold(const int* etoks, int T, const float* const* hrow, int ldh) {
+        mtp_room(T);
         const int d = run_mtp(etoks, mtp_n, T, hrow, ldh);
         mtp_n += T, mtp_last = T - 1;
         return d;
@@ -4447,7 +4519,7 @@ static void alloc_pf(Model& M, int c, int TC) {
     CK(cudaSetDevice(c));
     P.TC = P.TCm = TC;
     if (const char* v = env("M5N_PF_STG")) P.nstg = std::max(4, atoi(v));
-    P.pool = (!env("M5N_PF_POOL") || atoi(env("M5N_PF_POOL")) != 0) && M.mtp_il < 0;   // (the MTP head reads a chunk's rows after the read)
+    P.pool = !env("M5N_PF_POOL") || atoi(env("M5N_PF_POOL")) != 0;   // (the MTP head's rows of the prompt: chunk_head keeps them, 27 Dec)
     const size_t T = (size_t) TC;
     const size_t before = K.vram;
     if (!P.pool) pf_layout(K, M.ctx, TC, false, (uint8_t*) dalloc(K, pf_layout(K, M.ctx, TC, false, nullptr)));
@@ -4636,7 +4708,7 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     if (const char* v = env("M5N_KVRING")) M.ring = std::max(16384, atoi(v) / 4096 * 4096);
     if (const char* v = env("M5N_KVRAM_ON")) M.ram_on = atoi(v) / 4096 * 4096;
     M.ram_on = std::max(M.ram_on, M.ring);
-    M.kvram = M.kvgrow && ctx > M.ram_on && M.mtp_il < 0 && !(env("M5N_KVRAM") && atoi(env("M5N_KVRAM")) == 0) && !(env("M5N_ATTNL") && atoi(env("M5N_ATTNL")) != 2) &&
+    M.kvram = M.kvgrow && ctx > M.ram_on && !(env("M5N_KVRAM") && atoi(env("M5N_KVRAM")) == 0) && !(env("M5N_ATTNL") && atoi(env("M5N_ATTNL")) != 2) &&
               !(env("M5N_PF_POOL") && atoi(env("M5N_PF_POOL")) == 0);
     std::vector<std::thread> th;
     for (int c = 0; c < NC; ++c)
@@ -5139,7 +5211,7 @@ struct M5nServe : q4e::ServeEngine {
                     int take = 0;
                     d.assign((size_t) std::min(K, TWMAX - 1), 0);
                     q = sure(0, head(d.data(), 0, t)), ++n_hd;
-                    fold += 0.05 * (std::min(t[0], 3 * fold) - fold);
+                    if (t[0] > 0) fold += 0.05 * (std::min(t[0], 3 * fold) - fold);
                     double ch = q, spent = 0;
                     v = ch - r1 * (c[2] - c[1]);
                     if (v > 0) top = v, take = 1;
@@ -5176,7 +5248,7 @@ struct M5nServe : q4e::ServeEngine {
                     double t1 = 0;
                     for (int j = 1; j < bm; ++j) head(d.data(), j, t), t1 += t[1];
                     t[1] = t1;
-                    fold += 0.05 * (std::min(t[0], 3 * fold) - fold);
+                    if (t[0] > 0) fold += 0.05 * (std::min(t[0], 3 * fold) - fold);
                     if (bm > 1) step += 0.05 * (std::min(t[1] / (bm - 1), 3 * step) - step);
                     best = bm, src = 2;
                 }
@@ -5186,6 +5258,7 @@ struct M5nServe : q4e::ServeEngine {
         }
     } dp;
     int mt_rows = 0;       // the trunk's hidden rows of the last commit, not read by the head yet
+    int mt_tail = 0, mt_tail_at = 0;   // the prompt's last rows (Mtp::tail), not read yet either, and the first one's position
     bool mt_win = false;   // ... in the window's rows (else the one-token path's)
     bool mt_on = false;
     // draft j of the MTP head and how sure it is: for j = 0 it reads the last commit's rows with the tokens after them (the end of ctx), then it goes on by itself
@@ -5197,6 +5270,18 @@ struct M5nServe : q4e::ServeEngine {
             return E.mtp_p;
         }
         const float* h[NC] = {mt_win ? M.cards[0].win.xa : M.cards[0].xa, mt_win ? M.cards[1].win.xa : M.cards[1].xa};
+        if (mt_tail > 0) {   // (without a commit yet the draft comes from the prompt's last rows)
+            const int m = mt_rows ? 0 : std::min(mt_tail, TWMAX), k = mt_tail - m;
+            const float* g[NC] = {M.cards[0].mtp.tail, M.cards[1].mtp.tail};
+            const int* const next_tok = ctx.data() + mt_tail_at + 1;
+            E.mtp_kv(next_tok, k, g, N);
+            mt_tail = 0;
+            if (m) {
+                g[0] += (size_t) k * N, g[1] += (size_t) k * N;
+                d[0] = E.mtp_fold(next_tok + k, m, g, N);
+                return E.mtp_p;   // (t[0] stays 0: this is not what a run costs)
+            }
+        }
         d[0] = E.mtp_fold(ctx.data() + ctx.size() - (size_t) mt_rows, mt_rows, h, N);
         t[0] = (now_s() - t0) * 1e3;
         mt_rows = 0;
@@ -5205,7 +5290,7 @@ struct M5nServe : q4e::ServeEngine {
     std::function<std::vector<int>(const std::vector<int>&, int)> own_drafts(int lookup) override {
         if (wmax < 2 || (env("M5N_LOOKUP_POLICY") && atoi(env("M5N_LOOKUP_POLICY")) == 0)) return nullptr;
         return [this, lookup](const std::vector<int>& ctx, int room) {
-            return dp.next(ctx, std::min({lookup, room, wmax - 1}), mt_on ? mt_rows : 0, [&](int* d, int j, double* t) { return head_draft(ctx, d, j, t); });
+            return dp.next(ctx, std::min({lookup, room, wmax - 1}), mt_on ? mt_rows + mt_tail : 0, [&](int* d, int j, double* t) { return head_draft(ctx, d, j, t); });
         };
     }
     const std::vector<int>& tokens() const override { return toks; }
@@ -5461,7 +5546,9 @@ struct M5nServe : q4e::ServeEngine {
                          dp.rounds, dp.a_lk, dp.n_lk, dp.a_mt, dp.n_mt, dp.n_hd, dp.c[1], dp.c[2], dp.c[3], dp.c[4], dp.fold, dp.step);
         dp.start();
         dp.n_lk = dp.a_lk = dp.n_mt = dp.a_mt = dp.rounds = dp.n_hd = 0;
-        mt_rows = 0, E.mtp_n = 0;   // the head's memory starts with the reply
+        mt_rows = mt_tail = 0, E.mtp_n = 0;   // the head's memory starts with the prompt's last rows
+        if (const char* v = env("M5N_MTP_TAIL")) E.mtp_tail = atoi(v);
+        const auto tail_read = [&]() { if (mt_on && E.mtp_tail > 0) mt_tail = M.cards[0].mtp.tail_n, mt_tail_at = (int) toks.size() - mt_tail; };
         ReadPower::Hold power_hold(n);   // M5N_READ_POWER: the higher limit while a long read runs (q4e's)
         int next = -1;
         const int TC = M.cards[0].pf.TCm;
@@ -5523,6 +5610,7 @@ struct M5nServe : q4e::ServeEngine {
                 }, &gs);
                 toks.insert(toks.end(), ids + i, ids + i + q);
                 i += q;
+                if (last) tail_read();
                 if (!chunk_done(i) || stop) return -1;
                 continue;
             }
@@ -5535,6 +5623,7 @@ struct M5nServe : q4e::ServeEngine {
                 next = E.run_chunk(ids + i, pos, T, last);
                 toks.insert(toks.end(), ids + i, ids + i + T);
                 i += T;
+                if (last) tail_read();
                 if (!last && toks.size() % (size_t) snap_every == 0) snapshot();
                 if (!chunk_done(i)) return -1;
                 continue;
@@ -6014,6 +6103,7 @@ int main(int argc, char** argv) {
                     else if (k == "pp") E.lm_pipe = atoi(v.c_str());
                     else if (k == "lt") E.lm_tail = atoi(v.c_str());
                     else if (k == "pz") E.pf_zero = atoi(v.c_str());
+                    else if (k == "mt") E.mtp_tail = atoi(v.c_str());
                     else if (k == "mk") mtpk = std::min(TWMAX - 1, std::max(0, atoi(v.c_str()))), wT = mtpk + 1;   // (M5N_MTP_K for this run on)
                     else if (k == "wo") E.wovl = atoi(v.c_str());
                     else if (k == "rs") E.rts = atoi(v.c_str());
@@ -6159,6 +6249,16 @@ int main(int argc, char** argv) {
             double tw = 0, th = 0;   // seconds in the windows and in the head
             int cur = outt.back();
             tg = now_s();
+            if (const int r = M.cards[0].mtp.tail_n; mtpk > 0 && chunk > 0 && E.mtp_tail > 0 && r > 0 && r <= (int) toks.size()) {   // the head's memory of the prompt's last tokens, as the server has it
+                std::vector<int> after(toks.end() - r + 1, toks.end());
+                after.push_back(cur);
+                const int m = std::min(r, TWMAX);
+                const float* g[NC] = {M.cards[0].mtp.tail, M.cards[1].mtp.tail};
+                E.mtp_n = 0, E.mtp_kv(after.data(), r - m, g, N);
+                g[0] += (size_t) (r - m) * N, g[1] += (size_t) (r - m) * N;
+                drafts[0] = E.mtp_fold(after.data() + r - m, m, g, N), nd = mtpk;
+                E.mtp_more(drafts, mtpk, dprob);
+            }
             while ((int) outt.size() < gen) {
                 const int g = (int) outt.size();
                 const int T = std::min(mtpk > 0 ? 1 + nd : wT, gen - g + 1);
