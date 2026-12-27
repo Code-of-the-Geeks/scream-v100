@@ -16,7 +16,6 @@
 #include "m5n_win.cuh"
 #include "m5n_wr3.cuh"
 #include "m5n_kv.cuh"
-#include "m5n_nv4.cuh"
 #include "m5n_power.hpp"
 
 #include <deque>
@@ -30,9 +29,6 @@
 #include <functional>
 #include <mutex>
 #include <thread>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -228,12 +224,6 @@ struct Mat16 {
     uint16_t* s = nullptr;
     int rows = 0, cols = 0;
     bool fine = false;   // Q8_0 with every scale below 2^-8 (k_hg3's one-instruction decoder)
-    // M5N_NV4 (27 Dec): the same matrix in 4 bits for the writing (k_mv4), beside the Q8_0 rows the reading uses; grp: which of g_nv4's bits
-    uint32_t* v4 = nullptr;
-    uint8_t* s4 = nullptr;
-    float* k4 = nullptr;   // a row's matrix scale * 2^14
-    int grp = 0;
-    bool fine4 = false;   // as fine, of the Q8_0 rows k_nv4_q8 makes of them
 };
 enum Kind { K_GDP, K_MQA };
 struct Block {
@@ -340,9 +330,6 @@ struct Card {
     Pf pf;
     Win win;
     Mtp mtp;
-    int8_t* nq = nullptr;   // M5N_NV4_READ: a 4-bit matrix as Q8_0 rows, nq_n values and their scales behind them; nqm: whose they are now
-    size_t nq_n = 0;
-    Mat16 nqm;
     cudaStream_t st{}, cst{}, xst{}, cst2{}, lst{};   // xst: M5N_OVL's router and routed experts; cst2: k_cache_copy; lst: M5N_LDPAR's latent down
     cudaEvent_t evsel{}, evcp{}, evx{}, evexp{}, evpred{}, evhr{}, evpick{}, evcopy{}, evld{}, evj{}, evl2{};
     std::vector<Block> B;
@@ -611,133 +598,6 @@ static Mat16 upmat(Card& K, const std::vector<Part>& ps) {
     return m;
 }
 static Mat16 upmat(Card& K, const GTensor& t, int64_t r0, int64_t nr, int64_t c0, int64_t nc) { return upmat(K, {Part{&t, r0, nr, c0, nc}}); }
-// 27 Dec: M5N_NV4 (LOSSY, off by default): dense matrices in 4 bits for the writing (m5n_nv4.cuh), from the NVFP4 side file M5N_NV4_FILE.
-// A list of groups: gdp (the recurrent blocks' input), shared (the shared experts), dense (the four dense FFNs), out (the attention
-// blocks' output); 1: all of them. The other matrices gain nothing in 4 bits (bench/mb_nv4.cu) and stay Q8_0
-enum { NV4_GDP = 1, NV4_SHARED = 2, NV4_DENSE = 4, NV4_OUT = 8 };
-static int g_nv4 = 0, g_nv4_on = 0;   // the groups loaded; the groups in use (M5N_SWEEP's nv=)
-static bool g_nv4_rd = false;   // the reading takes them now (M5N_SWEEP's nr=)
-static int g_nv4_read = 0;   // M5N_NV4_READ=1: the reading uses the 4-bit weights too and the cards hold no Q8_0 copy of them (more expert slots); 2: the copy stays (tests)
-struct Nv4File {
-    struct Ent { size_t off = 0; int rows = 1, cols = 1; };
-    std::map<std::string, Ent> h;
-    const uint8_t* base = nullptr;
-    size_t size = 0;
-    std::vector<int> mix, ffn;   // block -> the file's layer of its mixer, of its FFN (-1: none)
-    void open(const std::string& path) {
-        const int fd = ::open(path.c_str(), O_RDONLY);
-        struct stat st;
-        if (fd < 0 || fstat(fd, &st) != 0) throw std::runtime_error("m5n: M5N_NV4_FILE: cannot open " + path);
-        size = (size_t) st.st_size;
-        const uint8_t* m = (const uint8_t*) mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
-        uint64_t n = 0;
-        if (m == MAP_FAILED || size < 8 || (std::memcpy(&n, m, 8), n > size - 8)) throw std::runtime_error("m5n: M5N_NV4_FILE: not a safetensors file: " + path);
-        const std::string j((const char*) m + 8, (size_t) n);
-        base = m + 8 + n;
-        // {"name":{"dtype":"U8","shape":[r,c],"data_offsets":[a,b]},...}
-        for (size_t p = j.find("\"dtype\""); p != std::string::npos; p = j.find("\"dtype\"", p + 1)) {
-            const size_t e = j.rfind("\":", p), b = e == std::string::npos || !e ? e : j.rfind('"', e - 1), sh = j.find("\"shape\"", p), od = j.find("\"data_offsets\"", p);
-            if (e == std::string::npos || b == std::string::npos || sh == std::string::npos || od == std::string::npos) throw std::runtime_error("m5n: M5N_NV4_FILE: header");
-            Ent t;
-            unsigned long long a0 = 0, a1 = 0;
-            std::sscanf(j.c_str() + j.find('[', sh), "[%d ,%d", &t.rows, &t.cols);
-            if (std::sscanf(j.c_str() + j.find('[', od), "[%llu ,%llu", &a0, &a1) != 2 || a1 > size - 8 - n || a0 > a1) throw std::runtime_error("m5n: M5N_NV4_FILE: offsets");
-            t.off = (size_t) a0;
-            h[j.substr(b + 1, e - b - 1)] = t;
-        }
-        for (int L = 0; L < 1000; ++L) {   // the layers in order: an attention starts a block, an FFN (in the same layer, or alone in the next one) belongs to the block before it
-            const std::string l = "layers." + std::to_string(L);
-            if (h.count(l + ".attention.wq.weight")) mix.push_back(L), ffn.push_back(-1);
-            if ((h.count(l + ".ffn.ffn.w1.weight") || h.count(l + ".shared_experts.w1.weight")) && !ffn.empty()) ffn.back() = L;
-        }
-    }
-    const Ent& at(const std::string& n) const {
-        const auto it = h.find(n);
-        if (it == h.end()) throw std::runtime_error("m5n: M5N_NV4_FILE has no " + n);
-        return it->second;
-    }
-};
-static Nv4File g_nv4f;
-static float* upf(Card& K, const float* h, size_t n);
-// rows [r0, r0 + nr), columns [c0, c0 + nc) of the file's matrix name; w > 0: the row order [step][head][w] of the GGUF, the file's is [head][step][w]
-struct Part4 {
-    std::string name;
-    int r0, nr, c0, nc, w;
-};
-static void up4(Card& K, Mat16& m, int grp, const std::vector<Part4>& ps) {
-    if (!(g_nv4 & grp)) return;
-    const size_t vb = (size_t) m.cols / 2, sb = (size_t) m.cols / 16;
-    std::vector<uint32_t> v((size_t) m.rows * (m.cols / 8));
-    std::vector<uint8_t> s((size_t) m.rows * sb);
-    std::vector<float> kr((size_t) m.rows);
-    size_t r = 0;
-    float top = 0.f;
-    for (const Part4& p : ps) {
-        const Nv4File::Ent &W = g_nv4f.at(p.name + ".weight"), &S = g_nv4f.at(p.name + ".weight_scale"), &Z = g_nv4f.at(p.name + ".weight_scale_2");
-        float k;
-        std::memcpy(&k, g_nv4f.base + Z.off, 4);
-        if (p.nc != m.cols || p.c0 % 32 || p.nc % 32 || p.c0 + p.nc > 2 * W.cols || p.r0 + p.nr > W.rows || S.rows != W.rows || S.cols * 8 != W.cols || r + p.nr > (size_t) m.rows || !(k > 0.f))
-            throw std::runtime_error("m5n: M5N_NV4_FILE: " + p.name + " does not fit the model");
-        for (int i = 0; i < p.nr; ++i, ++r) {
-            uint8_t t = 0;
-            kr[r] = k * 16384.f;
-            int q = p.r0 + i;
-            if (p.w) q = ((q / p.w % GH) * GR + q / p.w / GH) * p.w + q % p.w;
-            const uint8_t* a = g_nv4f.base + W.off + (size_t) q * W.cols + p.c0 / 2;
-            for (size_t j = 0; j < vb / 4; ++j) {
-                uint32_t u;
-                std::memcpy(&u, a + 4 * j, 4);
-                v[r * (vb / 4) + j] = nv4_word(u);
-            }
-            const uint8_t* b = g_nv4f.base + S.off + (size_t) q * S.cols + p.c0 / 16;
-            for (size_t j = 0; j < sb; ++j) {
-                if (b[j] & 0x80) throw std::runtime_error("m5n: M5N_NV4_FILE: a negative scale in " + p.name);
-                s[r * sb + j] = b[j], t = std::max(t, b[j]);
-            }
-            top = std::max(top, k * (t >> 3 ? std::ldexp(1.f + (t & 7) / 8.f, (t >> 3) - 7) : (t & 7) / 512.f));
-        }
-    }
-    if (r != (size_t) m.rows) throw std::runtime_error("m5n: M5N_NV4_FILE: rows of " + ps[0].name);
-    m.grp = grp;
-    m.fine4 = top * 6.f / 127.f * 1.001f < 0.00390625f;   // (k_nv4_q8's scales: Mat16::fine)
-    if (g_nv4_read == 1) {
-        CK(cudaFree(m.q));
-        CK(cudaFree(m.s));
-        K.vram -= (size_t) m.rows * m.cols + (size_t) m.rows * (m.cols / 32) * 2;
-        m.q = nullptr, m.s = nullptr;
-    }
-    if (g_nv4_read && (size_t) m.rows * m.cols > K.nq_n) {
-        if (K.nq) {
-            CK(cudaFree(K.nq));
-            K.vram -= K.nq_n / 16 * 17;
-        }
-        K.nq_n = (size_t) m.rows * m.cols;
-        K.nq = (int8_t*) dalloc(K, K.nq_n / 16 * 17);
-    }
-    m.v4 = (uint32_t*) dalloc(K, v.size() * 4);
-    m.s4 = (uint8_t*) dalloc(K, s.size());
-    m.k4 = upf(K, kr.data(), kr.size());
-    CK(cudaMemcpy(m.v4, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(m.s4, s.data(), s.size(), cudaMemcpyHostToDevice));
-}
-static void nv4_env(int nb) {
-    const char* v = env("M5N_NV4");
-    if (!v || !*v || !std::strcmp(v, "0")) return;
-    const std::string s = std::string(",") + v + ",";
-    const std::pair<const char*, int> gs[] = {{"gdp", NV4_GDP}, {"shared", NV4_SHARED}, {"dense", NV4_DENSE}, {"out", NV4_OUT}, {"1", 15}, {"all", 15}};
-    size_t known = 1;
-    for (const auto& g : gs)
-        if (s.find("," + std::string(g.first) + ",") != std::string::npos) g_nv4 |= g.second, known += std::strlen(g.first) + 1;
-    if (known != s.size()) throw std::runtime_error("m5n: M5N_NV4=" + std::string(v) + ": a list of gdp, shared, dense, out (or 1: all)");
-    if (!env("M5N_NV4_FILE")) throw std::runtime_error("m5n: M5N_NV4 needs M5N_NV4_FILE=trunk-nvfp4.safetensors");
-    g_nv4f.open(env("M5N_NV4_FILE"));
-    if ((int) g_nv4f.mix.size() != nb) throw std::runtime_error("m5n: M5N_NV4_FILE has " + std::to_string(g_nv4f.mix.size()) + " blocks, the model " + std::to_string(nb));
-    g_nv4_on = g_nv4;
-    if (const char* r = env("M5N_NV4_READ")) g_nv4_read = atoi(r), g_nv4_rd = g_nv4_read != 0;
-    std::fprintf(stderr, "m5n: M5N_NV4: LOSSY writing%s, dense weights in 4 bits:%s%s%s%s\n", g_nv4_read ? " and reading" : "", g_nv4 & NV4_GDP ? " gdp" : "", g_nv4 & NV4_SHARED ? " shared" : "", g_nv4 & NV4_DENSE ? " dense" : "",
-                 g_nv4 & NV4_OUT ? " out" : "");
-}
 static float* upf(Card& K, const float* h, size_t n) {
     float* d = (float*) dalloc(K, n * 4);
     CK(cudaMemcpy(d, h, n * 4, cudaMemcpyHostToDevice));
@@ -794,17 +654,6 @@ static void load_card(Model& M, int c) {
             add(wa, (int64_t) GHC * c, GHC);                                              // alpha
             b.gw = upmat(K, m);
             if (b.gw.rows != GROWS_C) throw std::runtime_error("m5n: GDP rows");
-            if (g_nv4 & NV4_GDP) {   // (the same rows in the same order)
-                const std::string l = "layers." + std::to_string(g_nv4f.mix[il]) + ".attention.";
-                std::vector<Part4> p;
-                p.push_back({l + "wq", GHC * c * GK, GQ_C, 0, N, 0});
-                for (int s = 0; s < GR; ++s) p.push_back({l + "wk", (s * GH + GHC * c) * GK, GHC * GK, 0, N, GK});
-                for (int s = 0; s < GR; ++s) p.push_back({l + "wv", (s * GH + GHC * c) * GV, GHC * GV, 0, N, GV});
-                p.push_back({l + "wo_gate", GHC * c * GV, GZ_C, 0, N, 0});
-                for (int s = 0; s < GR; ++s) p.push_back({l + "w_beta", s * GH + GHC * c, GHC, 0, N, 1});
-                p.push_back({l + "w_decay", GHC * c, GHC, 0, N, 0});
-                up4(K, b.gw, NV4_GDP, p);
-            }
             // conv weights in the same channel order: q, k, v of the full model's channels
             const GTensor& cw = g.t(bn(il, "ssm_conv1d.weight"));
             const float* cwd = (const float*) cw.data;
@@ -839,7 +688,6 @@ static void load_card(Model& M, int c) {
             b.ikn_w = upf(K, g.t(bn(il, "indexer.k_norm.weight")));
             b.ikn_b = upf(K, g.t(bn(il, "indexer.k_norm.bias")));
             b.awo = upmat(K, g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD);
-            if (g_nv4 & NV4_OUT) up4(K, b.awo, NV4_OUT, {{"layers." + std::to_string(g_nv4f.mix[il]) + ".attention.wo", 0, N, QHC * HD * c, QHC * HD, 0}});
             if (!M.kvgrow) {   // (else in the expert slots: kv_place)
                 b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
                 b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
@@ -855,11 +703,6 @@ static void load_card(Model& M, int c) {
         if (b.dense) {
             b.fu = upmat(K, g.t(bn(il, "ffn_up.weight")), (int64_t) FDC * c, FDC, 0, N);
             b.fd = upmat(K, g.t(bn(il, "ffn_down.weight")), 0, N, (int64_t) FDC * c, FDC);
-            if (g_nv4 & NV4_DENSE) {
-                const std::string l = "layers." + std::to_string(g_nv4f.ffn[il]) + ".ffn.ffn.";
-                up4(K, b.fu, NV4_DENSE, {{l + "w1", FDC * c, FDC, 0, N, 0}});
-                up4(K, b.fd, NV4_DENSE, {{l + "w2", 0, N, FDC * c, FDC, 0}});
-            }
         }
         if (b.moe) {
             b.hcm_r = upf(K, g.t(bn(il, "hc_moe_read.weight")));
@@ -886,11 +729,6 @@ static void load_card(Model& M, int c) {
             b.lup = upmat(K, g.t(bn(il, "ffn_latent_up.weight")), 0, N, (int64_t) LATC * c, LATC);
             b.su = upmat(K, g.t(bn(il, "ffn_up_shexp.weight")), (int64_t) FSC * c, FSC, 0, N);
             b.sd = upmat(K, g.t(bn(il, "ffn_down_shexp.weight")), 0, N, (int64_t) FSC * c, FSC);
-            if (g_nv4 & NV4_SHARED) {
-                const std::string l = "layers." + std::to_string(g_nv4f.ffn[il]) + ".shared_experts.";
-                up4(K, b.su, NV4_SHARED, {{l + "w1", FSC * c, FSC, 0, N, 0}});
-                up4(K, b.sd, NV4_SHARED, {{l + "w2", 0, N, FSC * c, FSC, 0}});
-            }
         }
     }
     K.out_norm = upf(K, g.t("output_norm.weight"));
@@ -1195,7 +1033,7 @@ static size_t pf_small_w(const Card& K) {   // floats
         for (const Mat16* m : {&b.iqb, &b.router16}) n = std::max(n, (size_t) m->rows * m->cols);
     for (const Block& b : K.B)   // (a matrix k_hg* cannot take is widened after all)
         for (const Mat16* m : {&b.gw, &b.gwo, &b.aw, &b.awo, &b.fu, &b.fd, &b.ldown, &b.lup, &b.su, &b.sd})
-            if (!(m->q || m->v4) || m->cols % 32) n = std::max(n, (size_t) m->rows * m->cols);
+            if (!m->q || m->cols % 32) n = std::max(n, (size_t) m->rows * m->cols);
     return n;
 }
 static size_t pf_layout(Card& K, int ctx, int TC, bool half, uint8_t* base, bool small = false) {
@@ -1282,30 +1120,7 @@ struct Engine {
         else k_mvTs<T, 4><<<g(4, 256), 256, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
         return true;
     }
-    // M5N_NV4: a matrix in 4 bits, T vectors (k_mv4: each vector the same bits for every T, so a verify window agrees with the token path);
-    // grids and rows a warp from bench/mb_nv4.cu (125 W)
-    bool mv4(const Mat16& m, const float* x, int ldx, int T, float* y, int ldy, int act, int acc, cudaStream_t s) {
-        if (!m.v4 || !(g_nv4_on & m.grp)) return false;
-        const bool wide = m.cols > 4096;   // (the FFN's way down: 6,144 columns, two vectors at most fit a block's shared memory)
-        if (wide && T > 2) {
-            mv4(m, x, ldx, 2, y, ldy, act, acc, s);
-            return mv4(m, x + (size_t) 2 * ldx, ldx, T - 2, y + (size_t) 2 * ldy, ldy, act, acc, s);
-        }
-        const int nb = T == 1 && m.rows > 4096 ? 56 * mv_grid : 56;
-        const bool again = T > 2 || (T == 2 && wide);
-#define M5N_MV4(TT, AG) do { if (m.rows > 2048) k_mv4<TT, 2, AG><<<nb, 512, nv4_sh(TT, m.cols, again), s>>>(m.v4, m.s4, m.k4, m.cols, m.rows, x, ldx, y, ldy, act, acc); \
-                             else k_mv4<TT, 1, AG><<<nb, 512, nv4_sh(TT, m.cols, again), s>>>(m.v4, m.s4, m.k4, m.cols, m.rows, x, ldx, y, ldy, act, acc); } while (0)
-        if (T == 1) M5N_MV4(1, false);
-        else if (T == 2 && again) M5N_MV4(2, true);
-        else if (T == 2) M5N_MV4(2, false);
-        else if (T == 3) M5N_MV4(3, true);
-        else M5N_MV4(4, true);
-#undef M5N_MV4
-        return true;
-    }
     void mvq(Card& K, const Mat16& m, const float* x, float* y, int act, int acc, cudaStream_t s) {
-        if (mv4(m, x, m.cols, 1, y, m.rows, act, acc, s)) return;
-        if (!m.q) throw std::runtime_error("m5n: a dense matrix without its Q8_0 rows (M5N_NV4_READ=1)");
         if (mvs && mvs_run<1>(m, x, m.cols, y, m.rows, act, acc, s)) return;
         if (m.rows >= mvq_mid) {
             if (mvq_g == 2) k_mv3q<4, 2><<<(m.rows + 31) / 32, 256, 0, s>>>(m.q, m.s, m.cols, m.rows, x, y, act, acc);
@@ -2296,18 +2111,7 @@ struct Engine {
         } else if (hg == 2) k_hgc<4, 1, OUT><<<g, 256, 0, K.st>>>(W.q, W.s, W.rows, W.cols, x, T, y, ldy);
         else k_hgc<4, 2, OUT><<<g, 256, 0, K.st>>>(W.q, W.s, W.rows, W.cols, x, T, y, ldy);
     }
-    // M5N_NV4_READ: a 4-bit matrix as Q8_0 rows in the card's scratch, on K.st just before the product that reads them (every product of a
-    // read is on K.st, one after another)
-    const Mat16& rd(Card& K, const Mat16& W) {
-        if (!W.v4 || !(g_nv4_on & W.grp) || (W.q && !g_nv4_rd)) return W;
-        const size_t n = (size_t) W.rows * W.cols;
-        Mat16& R = K.nqm;
-        R.rows = W.rows, R.cols = W.cols, R.fine = W.fine4, R.q = K.nq, R.s = (uint16_t*) (K.nq + n);
-        k_nv4_q8<<<(unsigned) std::min<size_t>((n / 32 + 255) / 256, 1792), 256, 0, K.st>>>(W.v4, W.s4, W.k4, W.cols / 32, n / 32, R.q, R.s);
-        return R;
-    }
-    void hgemm16(Card& K, const Mat16& W0, const float* X, int ldx, int T, __half* Y16, __half* peer = nullptr) {
-        const Mat16& W = rd(K, W0);
+    void hgemm16(Card& K, const Mat16& W, const float* X, int ldx, int T, __half* Y16, __half* peer = nullptr) {
         Pf& P = K.pf;
         const int c = K.c, o = 1 - c;
         const size_t n = (size_t) W.rows * W.cols;
@@ -2352,22 +2156,20 @@ struct Engine {
         const cudaError_t e = cudaGetLastError();
         throw std::runtime_error("m5n: cublasSgemm failed (status " + std::to_string((int) cs) + ", line " + std::to_string(line) + ", CUDA: " + cudaGetErrorName(e) + ")");
     }
-    void gemm(Card& K, const Mat16& W0, const float* X, int ldx, int T, float* Y, int ldy, float beta = 0.f, bool fp32 = false) {
+    void gemm(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, int ldy, float beta = 0.f, bool fp32 = false) {
         Pf& P = K.pf;
-        const size_t n = (size_t) W0.rows * W0.cols;
+        const size_t n = (size_t) W.rows * W.cols;
         if (pf_half && !fp32) {
             half_alloc(K);
-            if (hg >= 2 && (W0.q || W0.v4) && W0.cols % 32 == 0 && beta == 0.f && ldy % 4 == 0) {
-                const Mat16& W = rd(K, W0);   // straight into the f32 rows
+            if (hg >= 2 && W.q && W.cols % 32 == 0 && beta == 0.f && ldy % 4 == 0) {
                 k_rows_f16<<<h_blocks((size_t) T * W.cols), 256, 0, K.st>>>(X, ldx, W.cols, T, h_x16[K.c]);
                 hg_run(K, W, h_x16[K.c], T, Y, ldy);
                 return;
             }
-            hgemm16(K, W0, X, ldx, T, h_y16[K.c]);
-            k_f16_acc<<<h_blocks((size_t) T * W0.rows), 256, 0, K.st>>>(h_y16[K.c], W0.rows, T, Y, ldy, beta);
+            hgemm16(K, W, X, ldx, T, h_y16[K.c]);
+            k_f16_acc<<<h_blocks((size_t) T * W.rows), 256, 0, K.st>>>(h_y16[K.c], W.rows, T, Y, ldy, beta);
             return;
         }
-        const Mat16& W = rd(K, W0);
         if (W.q)   // 21 Dec: Q8_0 widened exactly (d * q)
             k_q8_f32<<<(unsigned) std::min<size_t>((n / 4 + 255) / 256, 4096), 256, 0, K.st>>>(W.q, W.s, n, P.w32);
         else
@@ -2401,13 +2203,12 @@ struct Engine {
     // host, each compute stream waits for the other's last copy. Every element is cuBLAS's sum for its row and token as before
     // (checked: the same logits). Returns where the other card's partials landed on this card
     int xs = 2;   // M5N_XS: slices of a chunk (1: one GEMM, then xchg_pf as before); 21 Dec: 2 (chunks of 2048) keeps the bits
-    const float* gemm_xchg(Card& K, const Mat16& W0, const float* X, int ldx, int T, float* Y, float beta) {
+    const float* gemm_xchg(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, float beta) {
         part_free(K);
         if (xs <= 1 || T < 2 * 1024) {   // slices of 1024 tokens or more: cuBLAS takes the same kernel as for 2048 (the same bits; smaller ones differ)
-            gemm(K, W0, X, ldx, T, Y, N, beta);
+            gemm(K, W, X, ldx, T, Y, N, beta);
             return xchg_pf(K, Y, T, N, false);
         }
-        const Mat16& W = rd(K, W0);
         Pf& P = K.pf;
         const int c = K.c, o = 1 - c, b = (int) (P.xk % 2);
         Card& O = M.cards[o];
@@ -3687,15 +3488,14 @@ struct Engine {
         }
     }
     // Y (this card's sums: = X . W^T, or += with beta 1) and its copy to dst on the other card, slice after slice on P.cps; ev: copied
-    void send_gemm(Card& K, const Mat16& W0, const float* X, int ldx, int T, float* Y, float beta, float* dst, cudaEvent_t ev) {
+    void send_gemm(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, float beta, float* dst, cudaEvent_t ev) {
         Pf& P = K.pf;
         const int c = K.c, o = 1 - c;
         if (pf_half) {
-            hgemm16(K, W0, X, ldx, T, (__half*) Y, (__half*) dst);
+            hgemm16(K, W, X, ldx, T, (__half*) Y, (__half*) dst);
             CK(cudaEventRecord(ev, P.cps));
             return;
         }
-        const Mat16& W = rd(K, W0);
         const size_t n = (size_t) W.rows * W.cols;
         if (W.q) k_q8_f32<<<(unsigned) std::min<size_t>((n / 4 + 255) / 256, 4096), 256, 0, K.st>>>(W.q, W.s, n, P.w32);
         else k_bf16_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, K.st>>>(W.d, n, P.w32);
@@ -3983,7 +3783,6 @@ struct Engine {
         if (!s) s = K.st;
         const int rpw = m.rows >= mv_big ? 4 : m.rows >= mv_mid ? 2 : 1;
         const int g = (m.rows + 8 * rpw - 1) / (8 * rpw);
-        if (mv4(m, x, ldx, T, y, ldy, act, acc, s)) return;
         if (m.q) {   // 21 Dec: Q8_0 rows (k_mvTq: each vector the token path's Q8_0 bits); 4 rows a warp for T <= 2 from mvq_mid rows, else 2
             if (mvs && (T == 1 ? mvs_run<1>(m, x, ldx, y, ldy, act, acc, s) : T == 2 ? mvs_run<2>(m, x, ldx, y, ldy, act, acc, s)
                         : T == 3 ? mvs_run<3>(m, x, ldx, y, ldy, act, acc, s) : mvs_run<4>(m, x, ldx, y, ldy, act, acc, s))) return;
@@ -4654,7 +4453,6 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     // Q4E_EXTRA_GGUF (set beside the model by main() when the file is there)
     const int nextn = M.g.has("nemochonk.nextn_predict_layers") ? (int) M.g.i("nemochonk.nextn_predict_layers") : 0;
     M.nb = (int) M.g.i("nemochonk.block_count") - nextn;
-    nv4_env(M.nb);
     const bool mtp_off = env("M5N_MTP") && std::string(env("M5N_MTP")) == "0";
     if (!mtp_off && (nextn >= 1 || M.g.find(bn(M.nb, "nextn.eh_proj.weight")))) M.mtp_il = M.nb;
     if (!mtp_off && M.mtp_il < 0)
@@ -6078,8 +5876,6 @@ int main(int argc, char** argv) {
                     else if (k == "ms") E.mvs = atoi(v.c_str());
                     else if (k == "jn") E.jn = atoi(v.c_str());
                     else if (k == "gd") E.mv_grid = std::max(1, std::min(2, atoi(v.c_str())));
-                    else if (k == "nr") g_nv4_rd = g_nv4_read && atoi(v.c_str());   // (M5N_NV4_READ=2: the reading with the 4-bit weights or not)
-                    else if (k == "nv") g_nv4_on = g_nv4 & atoi(v.c_str());   // the 4-bit groups in use (of those M5N_NV4 loaded)
                     else if (k == "mi") E.mirror = atoi(v.c_str());
                     else if (k == "we") E.wexp = atoi(v.c_str());
                     else if (k == "dd") E.dn_direct = atoi(v.c_str());
