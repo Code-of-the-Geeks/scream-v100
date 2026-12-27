@@ -363,6 +363,72 @@ __global__ void k_mvTs(const int8_t* __restrict__ Q, const uint16_t* __restrict_
         }
 }
 
+// 27 Dec (night): k_mvTs with a grid that stays (a multiple of the 56 SMs): a block stages x once and its warps take one group of RPW rows after
+// another, dealt out block by block, so x is staged a fifth as often and every SM gets the same share. The same bits
+template <int T, int RPW>
+__global__ void k_mvTg(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows, const float* __restrict__ x,
+                       int ldx, float* __restrict__ y, int ldy, int act, int acc) {
+    extern __shared__ float xs[];
+    float4* xs4 = (float4*) xs;
+    const int lane = threadIdx.x & 31;
+    const int nc16 = ncols >> 4, nb = ncols >> 5;
+    for (int j = threadIdx.x; j < 4 * nc16; j += blockDim.x)   // j = 4 c + i -> [i][c]
+#pragma unroll
+        for (int t = 0; t < T; ++t) xs4[(t * 4 + (j & 3)) * nc16 + (j >> 2)] = __ldg((const float4*) (x + (size_t) t * ldx) + j);
+    __syncthreads();
+    for (int g = threadIdx.x >> 5;; g += blockDim.x >> 5) {
+        const int r0 = (g * gridDim.x + blockIdx.x) * RPW;
+        if (r0 >= nrows) return;
+        const uint4* w = (const uint4*) (Q + (size_t) r0 * ncols);
+        const uint16_t* sc = S + (size_t) r0 * nb;
+        float s[RPW][T];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r)
+#pragma unroll
+            for (int t = 0; t < T; ++t) s[r][t] = 0.f;
+        for (int c = lane; c < nc16; c += 32) {
+            uint4 q[RPW];
+            float e[RPW], f[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const bool in = r0 + r < nrows;
+                q[r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0u, 0u, 0u, 0u);
+                const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+                e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4 xx[T];
+#pragma unroll
+                for (int t = 0; t < T; ++t) xx[t] = xs4[(t * 4 + i) * nc16 + c];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const uint32_t a = (i == 0 ? q[r].x : i == 1 ? q[r].y : i == 2 ? q[r].z : q[r].w) ^ 0x80808080u;
+                    const float w0 = q8w(a, 0, e[r], f[r]), w1 = q8w(a, 1, e[r], f[r]), w2 = q8w(a, 2, e[r], f[r]), w3 = q8w(a, 3, e[r], f[r]);
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        s[r][t] = fmaf(w0, xx[t].x, s[r][t]);
+                        s[r][t] = fmaf(w1, xx[t].y, s[r][t]);
+                        s[r][t] = fmaf(w2, xx[t].z, s[r][t]);
+                        s[r][t] = fmaf(w3, xx[t].w, s[r][t]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r)
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float v = warp_sum(s[r][t]);
+                if (lane == 0 && r0 + r < nrows) {
+                    if (act == 1) v = relu2c(v);
+                    float* o = y + (size_t) t * ldy + r0 + r;
+                    *o = acc ? *o + v : v;
+                }
+            }
+    }
+}
+
 // 21 Dec (night): k_mv_bf16x4's sums (the same bits: a lane's chunks of 4 columns in order) with the block's x staged in shared memory
 // and RPW rows a warp
 template <int RPW>
