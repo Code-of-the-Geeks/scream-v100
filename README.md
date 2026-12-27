@@ -173,6 +173,7 @@ The engines come from these places:
 - **Mistral 5 Nano** (preview) runs on `m5n`, our own engine.
   - A 95B MoE: its experts wait in RAM, and a cache in VRAM holds the ones in use.
   - It writes 104 tok/s and reads a 33.6k prompt at 1,540 (990 in FP32, a switch), at 125 W.
+  - An agent's short next turn is answered at once: the first token comes 69 ms after 17 new tokens, 171 ms after 100.
   - Up to 1M of context, and it reads pictures (1.9 s for a big one).
 - **DeepSeek V4 Flash** and **V4.1 Flash** (🧪 test builds) run on `ds4`, our own engine. Both need **128 GB of RAM** and a CPU with AVX-512 VNNI for the full speed; without it the cards compute everything.
   - V4 Flash, a 284B MoE, writes 50 tok/s and reads long prompts at 940-974. It does not read pictures.
@@ -678,6 +679,7 @@ It answers one conversation at a time; the others wait in RAM and are back in we
 |---|---:|---:|
 | 📖 Reading 4,198 tokens | **1,100 tok/s** | 810 tok/s |
 | 📖 Reading 33,577 tokens | **1,540 tok/s** | 990 tok/s |
+| ⚡ The first token after 17 / 100 / 300 new tokens of a running conversation | **69 / 171 / 382 ms** (164 / 319 / 464 before) | |
 | 📖 A 459,080-token document | **6.6 min** | 9.4 min |
 | 📖 A 733,780-token document | **12 min** | |
 | ✍️ Writing after 223,936 / 465,811 / 733,780 tokens | **91 / 85 / 79 tok/s** (82 / 70 / 52 the day before) | the same |
@@ -835,6 +837,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 27 Dec 2026 | ⚡ **Mistral 5 Nano answers an agent's short next turns much sooner**, at the same 125 W and with the same bits: after 17 new tokens the first one comes in **69 ms** (164 before), after 100 in **171** (319), after 300 in **382** (464). A prompt that leaves the conversation somewhere in the middle reads hardly any known text again, and only new text is tokenized. Long prompts are read as fast as before ([more](engine-m5n/README.md#how-it-works)) |
 | 26 Dec 2026 | 🔧 **Please rebuild `q4e`, `m5n`, `mg` and `hy41` if you built them for the P100 before today.** The tool that renames registers after ptxas could reuse one before a late instruction had read it (SentientSun, #103). We never saw a wrong answer from it, and the repaired q4e and m5n give the same bits on our cards, but nothing guaranteed that ([more](engine-mg/README.md#register-banks-toolssassfixpy)). Also repaired: q4e with two or more conversations and a Q8_0 draft head, as in UD-Q4_K_M, ended at its first request (canusorn, #105) |
 | 26 Dec 2026 | 🤝 **Seven contributions are merged.** **DeepSeek V4.1 Flash** on an RTX 4070 and an RTX 3060 goes from 28 to **35 tok/s**, and a conversation that another one interrupts waits in RAM: 80k tokens are back in under a second (dexmac221, #96, #97, #99, #102; [more](engine-ds4/README.md#other-machines)). Flash-Next's engine writes faster on the **P40** (spamferkel, #91), q4e no longer reads a long prompt twice when another conversation takes its place (mdepa91, #95), and Muse Glimmer 1.5's server survives a picture encoder that hangs (Neon-Pumpkin, #104) |
 | 25 Dec 2026 | 🤝 **Two contributions are merged.** Muse Glimmer 1.5's server has a **monitor page** for the browser: what the model is doing, its speeds, the context in use and the disks (Neon-Pumpkin, #89; [more](engine-mg/README.md#serving-serve)). And q4e loads the smaller **UD-Q2_K_XL** of Qwen4-35B-A3B, which fits 64k of context on two **12 GB** P100s, where UD-Q3_K_XL fits 32k. Its quality has not been measured yet (ajoakim, #90; [more](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl)) |

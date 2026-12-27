@@ -26,7 +26,7 @@ steps() {
   else   # nvcc's own steps with one more behind ptxas
     mkdir -p "$W/k"; cd "$W/k"
     nvcc $F --keep --keep-dir "$W/k" --dryrun -c -o "$W/m5n.o" "$D/src/m5n.cu" 2>&1 | sed -n 's/^#\$ //p' > "$W/steps.sh"
-    awk -v py="$PY" -v fix="$FIX" -v names="${M5N_SASSFIX_KERNELS:-k_hgc,k_hg3,k_moe_up64,k_moe_half2}" '
+    awk -v py="$PY" -v fix="$FIX" -v names="${M5N_SASSFIX_KERNELS:-k_hgc,k_hg3,k_moe_up64,k_moe_half2,k_hgs,k_up_few,k_dn_few}" '
       /^[A-Za-z_][A-Za-z_0-9]*=/ { p = index($0, "="); v = substr($0, p + 1); gsub(/"/, "\\\"", v); print "export " substr($0, 1, p) "\"" v "\""; next }
       { print $0 " || exit 1" }
       /(^|[ \/"])ptxas / { if (match($0, /-o "[^"]+\.cubin"/)) { c = substr($0, RSTART + 4, RLENGTH - 5); print py " \"" fix "\" \"" c "\" \"" c ".fix\" " names " && mv \"" c ".fix\" \"" c "\" || exit 1" } }
