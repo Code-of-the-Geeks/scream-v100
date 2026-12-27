@@ -9,8 +9,8 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 # `sudo -n nvidia-smi -pl`)
 export M5N_CHUNK="${M5N_CHUNK:-4096}"
 export M5N_READ_POWER="${M5N_READ_POWER-}"
-# the server writes one token at a time: no MTP head (~265 MB more VRAM for the expert cache)
-export M5N_MTP="${M5N_MTP:-0}"
+# the MTP head's drafts, offered only when it is sure enough: the same answers, code ~13 % faster (0: without it, 1.7 GB less RAM)
+export M5N_MTP="${M5N_MTP:-1}"
 # drafts from the conversation itself, checked in windows: the same answers, faster where a reply repeats the conversation (0: none)
 export M5N_LOOKUP="${M5N_LOOKUP:-3}"
 # prompts are read in FP16 with short sums, 1.5x faster than FP32 with no loss we can measure; M5N_PF_HALF=0: in FP32 (README.md, "Reading in FP16 or FP32")
