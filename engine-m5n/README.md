@@ -241,6 +241,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   Its short memory starts with the prompt's last 64 tokens instead of empty (`M5N_MTP_TAIL`, a tenth of a millisecond for four of them): on five texts 1 to 5 % more. And
   the read's buffers lie in the expert slots with the head too, which gives ~1,000 slots back. Through the server at 125 W, the same build
   without and with the head: new code 110-112 -> 124-128 tok/s, prose 102-111 -> 106-116, a file edited 156 -> 158, a text in another language 112 -> 113; every reply the same to the last character.
+  Sampled at temperature 0.7, with and without reasoning, 16 replies: +8 % on average (arithmetic 11-27 %, code 3-13 %, prose 0-5 %, another language -2 to +2 %), the same text for the same seed in all 16.
 - **Sampled picks from the cards** (21 Dec). A sampled token's draw needs only the 64 highest logits (top-k / top-p / min-p over
   them, as Strata's sampler), but every token copied the whole 262,144-logit row to the host and searched it there. Now each card
   sorts its half's highest logits (`k_top_keys`: 64-bit keys, value bits made ordered and the lower id first, a bitonic sort
