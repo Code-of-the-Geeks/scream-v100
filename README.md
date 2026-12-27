@@ -206,7 +206,7 @@ bash engine-inkling2/build.sh && bash engine-inkling2/setup.sh /data/inkling2
 bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
 ```
 
-🆕 🐧 **Hy4.1 flash** (test build) runs on its own engine and server; 96 GB of RAM, a CPU with AVX-512, 125 GB of disk. The two downloads are in its
+🆕 🐧 **Hy4.1 flash** (test build) runs on its own engine and server; 96 GB of RAM, a CPU with AVX-512 or AVX2, 125 GB of disk. The two downloads are in its
 [guide](engine-hy41/README.md#try-it), then:
 
 ```bash
@@ -482,6 +482,7 @@ We build and measure on the Tesla P100 (sm_60). These builds run the same engine
 | 2× Quadro P5000 16 GB | `strata-split-2 --p5000` · Flash-Next IQ3_S, 512k | 46.9 | 58.9 / 60.9 | 487 | mdh-technics |
 | 2× Quadro P5000 16 GB | `ink2 --p5000` · Inkling 2 Mini | 53.9 | 81.7 | 490 (53k) | mdh-technics |
 | **RTX 4070 12 GB + RTX 3060 12 GB** (sm_86) | `ds4` · DeepSeek V4.1 Flash IQ1_M, 64k, a CPU without AVX-512 ([how](engine-ds4/README.md#other-machines)) | 28.1 | | 423 (3.8k) | dexmac221 |
+| RTX 4070 12 GB + RTX 3060 12 GB | `hy41` · Hy4.1 flash INT4, 16k, a CPU with AVX2 only ([how](engine-hy41/README.md#another-machine)) | 31.8 | | 517 (3.7k) | dexmac221 |
 
 None of the Tesla, Titan and Quadro builds gives the P100's bits: Kepler and Maxwell have no f16 arithmetic and the Pascal GP104 / GP102 cards run it at
 1/64 of f32, so these builds compute the prompt's products (and the P5000's expert rows) in f32 where the P100 rounds f16
@@ -796,7 +797,7 @@ The build-by-build story, with the gain of each step, is in [docs/HISTORY.md](do
   builds of their own ([Other cards](#-other-cards-p40-p5000-m40)); other cards (GTX 10x0, ...) are not supported. DeepSeek V4.1 Flash has run on
   an RTX 4070 with an RTX 3060, once and not by us.
 - **Above 4G Decoding** on in the BIOS, so each card gets its 16 GiB BAR1. The engine refuses a card without one.
-- **64 GB of RAM** for Qwen4-35B-A3B; about 52 GB free for Mistral 5 Nano; Inkling 2 Mini and Muse Glimmer 1.5 sit in VRAM; **96 GB** and a CPU with AVX-512 for Hy4.1 flash; **128 GB** for DeepSeek V4 Flash and V4.1 Flash. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
+- **64 GB of RAM** for Qwen4-35B-A3B; about 52 GB free for Mistral 5 Nano; Inkling 2 Mini and Muse Glimmer 1.5 sit in VRAM; **96 GB** and a CPU with AVX-512 or AVX2 for Hy4.1 flash; **128 GB** for DeepSeek V4 Flash and V4.1 Flash. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
   32 GB with UD-Q4_K_XL's 32 GB mode, the Coder's experts exact or the fast profile (lossy), model files on an SSD.
 - **CUDA 12.x** (CUDA 13 dropped sm_60) with a host compiler it accepts (CUDA 12.4: gcc 13 at most), CMake 3.22+,
   git and Python 3.10+. The driver must support both CUDA 12 and Pascal (the 580 branch is NVIDIA's last for Pascal).
