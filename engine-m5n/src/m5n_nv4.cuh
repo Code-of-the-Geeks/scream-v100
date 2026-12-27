@@ -56,11 +56,12 @@ __device__ __forceinline__ float block_max(float m) {
 }
 // the same matrix as Q8_0 rows (32 columns: one f16 scale, 32 int8) for the reading kernels, when the cards hold no Q8_0 copy (M5N_NV4_READ=1):
 // the group's largest value takes 127 steps, so this rounding is ~40 times finer than the 4 bits' own; a thread 32 columns
-__global__ void k_nv4_q8(const uint32_t* __restrict__ V, const uint8_t* __restrict__ S, float k2, size_t n32, int8_t* __restrict__ Q, uint16_t* __restrict__ sc) {
+__global__ void k_nv4_q8(const uint32_t* __restrict__ V, const uint8_t* __restrict__ S, const float* __restrict__ kr, int nc32, size_t n32,
+                         int8_t* __restrict__ Q, uint16_t* __restrict__ sc) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n32; i += (size_t) gridDim.x * blockDim.x) {
         const uint4 w = __ldg((const uint4*) V + i);
         const uint32_t e = __ldg((const uint16_t*) S + i);
-        const float k[2] = {e4m3f(e & 0xffu) * k2, e4m3f(e >> 8) * k2};
+        const float k2 = __ldg(kr + i / nc32) * (1.f / 16384.f), k[2] = {e4m3f(e & 0xffu) * k2, e4m3f(e >> 8) * k2};
         const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
         float v[32], m = 0.f;
 #pragma unroll
@@ -92,11 +93,12 @@ __device__ __forceinline__ float h2sum(half2 a) { return __half2float(__low2half
 
 // y[t][r] (+)= W[r] . x[t]. The grid is a multiple of the 56 SMs and stays: a block stages x once (shared: nv4_sh bytes) and its warps
 // then take groups of RPW rows in turn, dealt out block by block, so that every SM gets the same share and x is staged few times
+// kr: a row's matrix scale (scale_2) times 2^14: the GDP's rows come from six matrices of the file
 // AGAIN 0: x goes to shared memory as f32 and becomes f16 pairs there; 1: read a second time instead (half the shared memory)
 constexpr size_t nv4_sh(int T, int ncols, bool again) { return (size_t) (again ? 2 : 4) * T * ncols; }
 template <int T, int RPW, bool AGAIN>
-__global__ void k_mv4(const uint32_t* __restrict__ V, const uint8_t* __restrict__ S, float k2, int ncols, int nrows, const float* __restrict__ x,
-                      int ldx, float* __restrict__ y, int ldy, int act, int acc) {
+__global__ void k_mv4(const uint32_t* __restrict__ V, const uint8_t* __restrict__ S, const float* __restrict__ kr, int ncols, int nrows,
+                      const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int act, int acc) {
     extern __shared__ float xs[];
     float4* xf = (float4*) xs;
     uint4* xs4 = (uint4*) xs;
@@ -136,17 +138,18 @@ __global__ void k_mv4(const uint32_t* __restrict__ V, const uint8_t* __restrict_
             }
         __syncthreads();
     }
-    const float ks = k2 * 16384.f;
     for (int g = wp;; g += nw) {
         const int r0 = (g * gridDim.x + blockIdx.x) * RPW;
         if (r0 >= nrows) return;
         const uint4* w = (const uint4*) (V + (size_t) r0 * (ncols >> 3));
         const uint16_t* sc = (const uint16_t*) S + (size_t) r0 * nc32;
-        float s[RPW][T];
+        float s[RPW][T], ks[RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r)
+        for (int r = 0; r < RPW; ++r) {
+            ks[r] = r0 + r < nrows ? __ldg(kr + r0 + r) : 0.f;
 #pragma unroll
             for (int t = 0; t < T; ++t) s[r][t] = 0.f;
+        }
         for (int c = lane; c < nc32; c += 32) {
             uint4 q[RPW];
             uint32_t e[RPW];
@@ -189,7 +192,7 @@ __global__ void k_mv4(const uint32_t* __restrict__ V, const uint8_t* __restrict_
         for (int r = 0; r < RPW; ++r)
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                float v = warp_sum(s[r][t]) * ks * inv[t];
+                float v = warp_sum(s[r][t]) * ks[r] * inv[t];
                 if (lane == 0 && r0 + r < nrows) {
                     if (act == 1) v = relu2c(v);
                     float* o = y + (size_t) t * ldy + r0 + r;

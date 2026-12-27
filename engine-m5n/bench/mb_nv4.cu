@@ -50,6 +50,10 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> W(MX / 8);
     for (size_t i = 0; i < W.size(); ++i) { uint32_t v; memcpy(&v, &V[4 * i], 4); W[i] = nv4_word(v); }
     uint32_t* dW;
+    float* dk;
+    const std::vector<float> kr(65536, k2 * 16384.f);
+    CK(cudaMalloc(&dk, kr.size() * 4));
+    CK(cudaMemcpy(dk, kr.data(), kr.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&dW, W.size() * 4));
     CK(cudaMemcpy(dW, W.data(), W.size() * 4, cudaMemcpyHostToDevice));
     int8_t* dq; uint16_t* ds; uint8_t *dV, *dS; float *dx, *y1, *y2;
@@ -152,7 +156,7 @@ int main(int argc, char** argv) {
             tot[T][nm] += t * s.n;
             best = std::min(best, t);
         };
-#define P4(T, R, B, K) put(T, "p" #R "/" #B "x" #K, us([&] { k_mv4<T, R, (T > 2)><<<56 * K, B, nv4_sh(T, C, T > 2)>>>(dW, dS, k2, C, M, dx, C, y2, M, 0, 0); }));
+#define P4(T, R, B, K) put(T, "p" #R "/" #B "x" #K, us([&] { k_mv4<T, R, (T > 2)><<<56 * K, B, nv4_sh(T, C, T > 2)>>>(dW, dS, dk, C, M, dx, C, y2, M, 0, 0); }));
         tot[1]["best"] += best * s.n;
         printf(" FP16 against f32: %.2g |", sqrt(d2 / r2));
         best = 1e9f;

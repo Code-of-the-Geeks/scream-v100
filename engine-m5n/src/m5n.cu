@@ -192,7 +192,7 @@ struct Mat16 {
     // M5N_NV4 (27 Dec): the same matrix in 4 bits for the writing (k_mv4), beside the Q8_0 rows the reading uses; grp: which of g_nv4's bits
     uint32_t* v4 = nullptr;
     uint8_t* s4 = nullptr;
-    float k4 = 0.f;
+    float* k4 = nullptr;   // a row's matrix scale * 2^14
     int grp = 0;
     bool fine4 = false;   // as fine, of the Q8_0 rows k_nv4_q8 makes of them
 };
@@ -382,6 +382,7 @@ struct Card {
     std::vector<GSeg> wsegs[TWMAX + 1];   // 21 Dec night (M5N_WGRAPH): the verify window of T tokens as graphs, the same way
     size_t vram = 0;
     Xch X8{};                  // phase 2: the exchange in 8-byte words (P2P or mapped host memory)
+    std::map<const float*, std::vector<float>> hcv;   // the HC constants on the card -> their values (k_join2 takes them as arguments)
     uint8_t* states = nullptr;     // serving: every GDP block's S and conv state one after the other, as in a snapshot (the blocks' S / conv_st point into it)
     std::vector<float*> snapbuf;   // serving: snapshots of the recurrent states (every GDP block's S, then its conv state)
 };
@@ -603,10 +604,10 @@ struct Nv4File {
             t.off = (size_t) a0;
             h[j.substr(b + 1, e - b - 1)] = t;
         }
-        for (int L = 0; L < 1000; ++L) {   // the layers in order: an attention layer starts a block, an FFN layer belongs to the block before it
+        for (int L = 0; L < 1000; ++L) {   // the layers in order: an attention starts a block, an FFN (in the same layer, or alone in the next one) belongs to the block before it
             const std::string l = "layers." + std::to_string(L);
             if (h.count(l + ".attention.wq.weight")) mix.push_back(L), ffn.push_back(-1);
-            else if ((h.count(l + ".ffn.ffn.w1.weight") || h.count(l + ".shared_experts.w1.weight")) && !ffn.empty()) ffn.back() = L;
+            if ((h.count(l + ".ffn.ffn.w1.weight") || h.count(l + ".shared_experts.w1.weight")) && !ffn.empty()) ffn.back() = L;
         }
     }
     const Ent& at(const std::string& n) const {
@@ -616,6 +617,7 @@ struct Nv4File {
     }
 };
 static Nv4File g_nv4f;
+static float* upf(Card& K, const float* h, size_t n);
 // rows [r0, r0 + nr), columns [c0, c0 + nc) of the file's matrix name; w > 0: the row order [step][head][w] of the GGUF, the file's is [head][step][w]
 struct Part4 {
     std::string name;
@@ -626,15 +628,18 @@ static void up4(Card& K, Mat16& m, int grp, const std::vector<Part4>& ps) {
     const size_t vb = (size_t) m.cols / 2, sb = (size_t) m.cols / 16;
     std::vector<uint32_t> v((size_t) m.rows * (m.cols / 8));
     std::vector<uint8_t> s((size_t) m.rows * sb);
+    std::vector<float> kr((size_t) m.rows);
     size_t r = 0;
+    float top = 0.f;
     for (const Part4& p : ps) {
         const Nv4File::Ent &W = g_nv4f.at(p.name + ".weight"), &S = g_nv4f.at(p.name + ".weight_scale"), &Z = g_nv4f.at(p.name + ".weight_scale_2");
         float k;
         std::memcpy(&k, g_nv4f.base + Z.off, 4);
-        if (p.nc != m.cols || p.c0 % 32 || p.nc % 32 || p.c0 + p.nc > 2 * W.cols || p.r0 + p.nr > W.rows || S.rows != W.rows || S.cols * 8 != W.cols || (r && k != m.k4))
+        if (p.nc != m.cols || p.c0 % 32 || p.nc % 32 || p.c0 + p.nc > 2 * W.cols || p.r0 + p.nr > W.rows || S.rows != W.rows || S.cols * 8 != W.cols || r + p.nr > (size_t) m.rows || !(k > 0.f))
             throw std::runtime_error("m5n: M5N_NV4_FILE: " + p.name + " does not fit the model");
-        m.k4 = k;
         for (int i = 0; i < p.nr; ++i, ++r) {
+            uint8_t t = 0;
+            kr[r] = k * 16384.f;
             int q = p.r0 + i;
             if (p.w) q = ((q / p.w % GH) * GR + q / p.w / GH) * p.w + q % p.w;
             const uint8_t* a = g_nv4f.base + W.off + (size_t) q * W.cols + p.c0 / 2;
@@ -646,16 +651,14 @@ static void up4(Card& K, Mat16& m, int grp, const std::vector<Part4>& ps) {
             const uint8_t* b = g_nv4f.base + S.off + (size_t) q * S.cols + p.c0 / 16;
             for (size_t j = 0; j < sb; ++j) {
                 if (b[j] & 0x80) throw std::runtime_error("m5n: M5N_NV4_FILE: a negative scale in " + p.name);
-                s[r * sb + j] = b[j];
+                s[r * sb + j] = b[j], t = std::max(t, b[j]);
             }
+            top = std::max(top, k * (t >> 3 ? std::ldexp(1.f + (t & 7) / 8.f, (t >> 3) - 7) : (t & 7) / 512.f));
         }
     }
     if (r != (size_t) m.rows) throw std::runtime_error("m5n: M5N_NV4_FILE: rows of " + ps[0].name);
     m.grp = grp;
-    uint8_t top = 0;
-    for (const uint8_t c : s) top = std::max(top, c);
-    const float se = top >> 3 ? std::ldexp(1.f + (top & 7) / 8.f, (top >> 3) - 7) : (top & 7) / 512.f;
-    m.fine4 = se * m.k4 * 6.f / 127.f * 1.001f < 0.00390625f;   // (k_nv4_q8's scales: Mat16::fine)
+    m.fine4 = top * 6.f / 127.f * 1.001f < 0.00390625f;   // (k_nv4_q8's scales: Mat16::fine)
     if (g_nv4_read == 1) {
         CK(cudaFree(m.q));
         CK(cudaFree(m.s));
@@ -672,6 +675,7 @@ static void up4(Card& K, Mat16& m, int grp, const std::vector<Part4>& ps) {
     }
     m.v4 = (uint32_t*) dalloc(K, v.size() * 4);
     m.s4 = (uint8_t*) dalloc(K, s.size());
+    m.k4 = upf(K, kr.data(), kr.size());
     CK(cudaMemcpy(m.v4, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(m.s4, s.data(), s.size(), cudaMemcpyHostToDevice));
 }
@@ -700,9 +704,15 @@ static float* upf(Card& K, const float* h, size_t n) {
 static float* upf(Card& K, const GTensor& t) {
     size_t n = 1;
     for (int i = 0; i < 4; ++i) n *= (size_t) t.ne[i];
-    if (t.type == q4e::G_F32) return upf(K, (const float*) t.data, n);
+    if (t.type == q4e::G_F32) {
+        float* d = upf(K, (const float*) t.data, n);
+        if (n <= 9) K.hcv[d].assign((const float*) t.data, (const float*) t.data + n);
+        return d;
+    }
     const std::vector<float> v = f32_of(t);   // the re-upload's BF16 hc_*_mix / indexer.proj: the same values in F32
-    return upf(K, v.data(), n);
+    float* d = upf(K, v.data(), n);
+    if (n <= 9) K.hcv[d] = v;
+    return d;
 }
 static float* zeros(Card& K, size_t n) {
     float* d = (float*) dalloc(K, n * 4);
@@ -1088,9 +1098,15 @@ static void setup_x8(Model& M) {
         K.X8.recv = inbox[c];
         K.X8.cnt = (unsigned*) dalloc(K, 64);
         CK(cudaMemset(K.X8.cnt, 0, 64));
+        if (p2p) {   // (through host memory a slot's reset would cross the bus as well)
+            const std::vector<unsigned> none((size_t) XR8 * XS, X4_NONE);
+            K.X8.recv4 = (unsigned*) dalloc(K, none.size() * 4);
+            CK(cudaMemcpy(K.X8.recv4, none.data(), none.size() * 4, cudaMemcpyHostToDevice));
+        }
         K.lsend = inbox[1 - c] + (size_t) XR8 * XS, K.lrecv = inbox[c] + (size_t) XR8 * XS;
         K.lmine = (unsigned long long*) dalloc(K, (size_t) ITOP * 8);
     }
+    for (int c = 0; c < NC; ++c) M.cards[c].X8.send4 = M.cards[1 - c].X8.recv4;
     std::fprintf(stderr, "m5n: exchange %s%s%s\n", p2p ? "card to card (P2P)" : "through mapped host memory", why.empty() ? "" : ": ",
                  why.c_str());
 }
@@ -1193,6 +1209,7 @@ struct Engine {
     // 6.51 -> 5.8 ms; a window's: 2 tokens 10.1 -> 7.0, 3 13.0 -> 8.2, 4 16.3 -> 9.0; one token's output head and short rows stay on k_mv3q)
     // 6 (27 Dec night): k_mvTg, a grid that stays, where it is faster (bench/mb_mvg.cu, 125 W: a token -2.6 %, a window of 2, 3, 4 tokens -10, -11, -9 %)
     int mvs = 6;
+    int mv_grid = 2;   // blocks an SM of the standing grids (1 leaves room for the kernels beside them: the MoE blocks' router and experts)
     template <int T>
     bool mvs_run(const Mat16& m, const float* x, int ldx, float* y, int ldy, int act, int acc, cudaStream_t s) {
         const size_t sh = (size_t) 4 * T * m.cols;
@@ -1200,7 +1217,8 @@ struct Engine {
         auto g = [&](int r, int b) { return (m.rows + b / 32 * r - 1) / (b / 32 * r); };
         if (mvs == 6 && (T == 1 ? m.rows == GROWS_C || m.rows == FDC || (m.rows == FSC && m.cols == N) || (m.rows == N && m.cols == GZ_C)
                                 : m.rows >= 2048 && m.cols <= N)) {
-            if (T <= 2) k_mvTg<T, 2><<<112, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
+            if (m.rows > 32768) k_mvTg<T, 1><<<112, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);   // (the head: 1298 / 1416 / 1294 -> 1062 / 1108 / 1192 us)
+            else if (T <= 2) k_mvTg<T, 2><<<56 * mv_grid, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
             else k_mvTg<T, 4><<<56, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
         } else if (mvs >= 5) {
             const int r = m.rows, cl = m.cols;
@@ -1226,7 +1244,7 @@ struct Engine {
             mv4(m, x, ldx, 2, y, ldy, act, acc, s);
             return mv4(m, x + (size_t) 2 * ldx, ldx, T - 2, y + (size_t) 2 * ldy, ldy, act, acc, s);
         }
-        const int nb = T == 1 && m.rows > 4096 ? 112 : 56;
+        const int nb = T == 1 && m.rows > 4096 ? 56 * mv_grid : 56;
         const bool again = T > 2 || (T == 2 && wide);
 #define M5N_MV4(TT, AG) do { if (m.rows > 2048) k_mv4<TT, 2, AG><<<nb, 512, nv4_sh(TT, m.cols, again), s>>>(m.v4, m.s4, m.k4, m.cols, m.rows, x, ldx, y, ldy, act, acc); \
                              else k_mv4<TT, 1, AG><<<nb, 512, nv4_sh(TT, m.cols, again), s>>>(m.v4, m.s4, m.k4, m.cols, m.rows, x, ldx, y, ldy, act, acc); } while (0)
@@ -1865,6 +1883,41 @@ struct Engine {
         }
     }
 
+    // the exchange of T tokens' partials (a token: T = 1, a verify window), the HC write and the next reads. M5N_JOIN (27 Dec night, the same bits,
+    // bench/mb_join.cu): 2 k_join2 with 4-byte words (8-byte ones through host memory), 1 with 8-byte words, 0 k_join / k_join_w.
+    // 125 W: a token 12.8 -> 9.4 us, a window of 2, 3, 4 tokens 18.4 -> 10.8, 23.4 -> 12.6, 27.3 -> 15.6
+    int jn = 2;
+    void join(Card& K, int T, const float* part, float* st, const float* mix, const float* hw, const HcRd& r1, const HcRd& r2, float eps) {
+        const Xch& X = K.X8;
+        if (!jn) {
+            if (T == 1) k_join<<<1, 1024, 0, K.st>>>(part, X, K.c, st, mix, hw, r1, r2, eps);
+            else {
+                k_join_w<<<T, 1024, 0, K.st>>>(part, X, K.c, st, mix, hw, r1, r2, eps);
+                k_cnt_inc<<<1, 1, 0, K.st>>>(X.cnt);
+            }
+            return;
+        }
+        JoinC q{};
+        const auto put = [&](const float* d, float* to, size_t n) {
+            const std::vector<float>& v = K.hcv.at(d);
+            if (v.size() != n) throw std::runtime_error("m5n: the HC constants");
+            std::copy(v.begin(), v.end(), to);
+        };
+        put(mix, q.m, 9), put(hw, q.h, 3), put(r1.w, q.w1, 3);
+        if (r2.y) put(r2.w, q.w2, 3);
+        if (jn >= 2 && X.recv4) k_join2<1><<<T, 1024, 0, K.st>>>(part, X, K.c, st, q, r1.nw, r1.y, r2.nw, r2.y, eps);
+        else k_join2<0><<<T, 1024, 0, K.st>>>(part, X, K.c, st, q, r1.nw, r1.y, r2.nw, r2.y, eps);
+    }
+    void join_lat(Card& K, int T, const float* y, const float* rn, float* latn, float eps) {
+        const Xch& X = K.X8;
+        if (jn >= 2 && X.recv4) k_join_lat2<1><<<T, LAT, 0, K.st>>>(y, X, K.c, rn, latn, eps);
+        else if (jn) k_join_lat2<0><<<T, LAT, 0, K.st>>>(y, X, K.c, rn, latn, eps);
+        else if (T == 1) k_join_lat<<<1, LAT, 0, K.st>>>(y, X, K.c, rn, latn, eps);
+        else {
+            k_join_lat_w<<<T, LAT, 0, K.st>>>(y, X, K.c, rn, latn, eps);
+            k_cnt_inc<<<1, 1, 0, K.st>>>(X.cnt);
+        }
+    }
     // phase 2 (19 Dec): one token at position pos on card c with the fused kernels (k_start, k_join, k_join_lat, k_gdp_conv_l2n),
     // k_mv2, the register experts and the 8-byte exchange. The same bits as token() (tools/test_m5n.sh: cmp the logits)
     void token2(int c, int pos, bool head = true) {
@@ -1959,12 +2012,12 @@ struct Engine {
             } else
                 next_reads(K, il, r1, r2);
             if (pred_nl >= 0) CK(cudaStreamWaitEvent(K.st, K.evhr, 0));   // (the early read is done before the join writes the streams)
-            k_join<<<1, 1024, 0, K.st>>>(K.part, K.X8, c, K.streams, b.hca_m, b.hca_w, r1, r2, eps);
+            join(K, 1, K.part, K.streams, b.hca_m, b.hca_w, r1, r2, eps);
             if (b.dense) {
                 mv2(K, b.fu, K.xf, K.sh, 1);
                 mv2(K, b.fd, K.sh, K.part);
                 next_reads(K, il, r1, r2);
-                k_join<<<1, 1024, 0, K.st>>>(K.part, K.X8, c, K.streams, b.hcf_m, b.hcf_w, r1, r2, eps);
+                join(K, 1, K.part, K.streams, b.hcf_m, b.hcf_w, r1, r2, eps);
             } else if (b.moe) {
                 mv2(K, b.su, K.xf, K.sh, 1);
                 mv2(K, b.sd, K.sh, K.part);
@@ -1982,10 +2035,10 @@ struct Engine {
                     seg_begin(K);
                 } else
                     moe_host_experts(K, b, c, pred_nl);
-                k_join_lat<<<1, LAT, 0, K.st>>>(K.ey, K.X8, c, b.rnorm, K.latn, eps);
+                join_lat(K, 1, K.ey, b.rnorm, K.latn, eps);
                 mv2(K, b.lup, K.latn + LATC * c, K.part, 0, 1);
                 next_reads(K, il, r1, r2);
-                k_join<<<1, 1024, 0, K.st>>>(K.part, K.X8, c, K.streams, b.hcf_m, b.hcf_w, r1, r2, eps);
+                join(K, 1, K.part, K.streams, b.hcf_m, b.hcf_w, r1, r2, eps);
             }
             if (dump_layers && c == 0) dump_streams(K, il);
         }
@@ -2203,7 +2256,7 @@ struct Engine {
         const size_t n = (size_t) W.rows * W.cols;
         Mat16& R = K.nqm;
         R.rows = W.rows, R.cols = W.cols, R.fine = W.fine4, R.q = K.nq, R.s = (uint16_t*) (K.nq + n);
-        k_nv4_q8<<<(unsigned) std::min<size_t>((n / 32 + 255) / 256, 1792), 256, 0, K.st>>>(W.v4, W.s4, W.k4, n / 32, R.q, R.s);
+        k_nv4_q8<<<(unsigned) std::min<size_t>((n / 32 + 255) / 256, 1792), 256, 0, K.st>>>(W.v4, W.s4, W.k4, W.cols / 32, n / 32, R.q, R.s);
         return R;
     }
     void hgemm16(Card& K, const Mat16& W0, const float* X, int ldx, int T, __half* Y16, __half* peer = nullptr) {
@@ -4188,14 +4241,12 @@ struct Engine {
             }
             if (b.dense || b.moe) r1 = HcRd{b.hcf_r, b.ffn_norm, W.xf}, r2 = HcRd{};
             else next_reads_w(K, il, r1, r2);
-            k_join_w<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, W.st, b.hca_m, b.hca_w, r1, r2, eps);
-            k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
+            join(K, T, W.part, W.st, b.hca_m, b.hca_w, r1, r2, eps);
             if (b.dense) {
                 mvT(K, b.fu, W.xf, N, T, W.sh, FDC, 1);
                 mvT(K, b.fd, W.sh, FDC, T, W.part, N);
                 next_reads_w(K, il, r1, r2);
-                k_join_w<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, W.st, b.hcf_m, b.hcf_w, r1, r2, eps);
-                k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
+                join(K, T, W.part, W.st, b.hcf_m, b.hcf_w, r1, r2, eps);
             } else if (b.moe) {
                 mvT(K, b.su, W.xf, N, T, W.sh, FSC, 1);
                 mvT(K, b.sd, W.sh, FSC, T, W.part, N);
@@ -4204,12 +4255,10 @@ struct Engine {
                     seg_begin(K);
                 } else
                     window_moe(K, b, T);
-                k_join_lat_w<<<T, LAT, 0, K.st>>>(W.ey, K.X8, c, b.rnorm, W.latn, eps);
-                k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
+                join_lat(K, T, W.ey, b.rnorm, W.latn, eps);
                 mvT(K, b.lup, W.latn + LATC * c, LAT, T, W.part, N, 0, 1);
                 next_reads_w(K, il, r1, r2);
-                k_join_w<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, W.st, b.hcf_m, b.hcf_w, r1, r2, eps);
-                k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
+                join(K, T, W.part, W.st, b.hcf_m, b.hcf_w, r1, r2, eps);
             }
         }
         mvT(K, K.out, W.xa, N, T, W.logits, VH);
@@ -4300,8 +4349,7 @@ struct Engine {
         mvT(K, b.su, Mt.mcur2, N, T, W.sh, FSC, 1);
         mvT(K, b.sd, W.sh, FSC, T, W.part, N);
         experts_w(K, b, T);
-        k_join_lat_w<<<T, LAT, 0, K.st>>>(W.ey, K.X8, c, b.rnorm, W.latn, eps);
-        k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
+        join_lat(K, T, W.ey, b.rnorm, W.latn, eps);
         mvT(K, b.lup, W.latn + LATC * c, LAT, T, W.part, N, 0, 1);
         k_mtp_join<<<T, 1024, 0, K.st>>>(W.part, K.X8, c, Mt.mres, Mt.mx, Mt.shnorm, Mt.mfin, eps);   // out = res + MoE; fin = rms(out) norm
         k_cnt_inc<<<1, 1, 0, K.st>>>(K.X8.cnt);
@@ -4520,11 +4568,11 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     M.ctx = ctx;
     M.kvgrow = slots <= 0 && !(env("M5N_KVGROW") && atoi(env("M5N_KVGROW")) == 0);
     if (const char* v = env("M5N_Q8")) g_q8 = atoi(v) != 0;
-    nv4_env(M.nb);
     // #76: the re-upload has 40 blocks and no nextn_predict_layers; its MTP layer (blk.40.*) comes from mtp-*.gguf through
     // Q4E_EXTRA_GGUF (set beside the model by main() when the file is there)
     const int nextn = M.g.has("nemochonk.nextn_predict_layers") ? (int) M.g.i("nemochonk.nextn_predict_layers") : 0;
     M.nb = (int) M.g.i("nemochonk.block_count") - nextn;
+    nv4_env(M.nb);
     const bool mtp_off = env("M5N_MTP") && std::string(env("M5N_MTP")) == "0";
     if (!mtp_off && (nextn >= 1 || M.g.find(bn(M.nb, "nextn.eh_proj.weight")))) M.mtp_il = M.nb;
     if (!mtp_off && M.mtp_il < 0)
@@ -4678,6 +4726,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_MVU")) E.mv_unr = atoi(v);
     if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
     if (const char* v = env("M5N_MVS")) E.mvs = atoi(v);
+    if (const char* v = env("M5N_JOIN")) E.jn = atoi(v);
     if (const char* v = env("M5N_MIRROR")) E.mirror = atoi(v);
     if (const char* v = env("M5N_WEXP")) E.wexp = atoi(v);
     if (const char* v = env("M5N_DN_DIRECT")) E.dn_direct = atoi(v);
@@ -5715,6 +5764,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_MVU")) E.mv_unr = atoi(v);
     if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
     if (const char* v = env("M5N_MVS")) E.mvs = atoi(v);
+    if (const char* v = env("M5N_JOIN")) E.jn = atoi(v);
     if (const char* v = env("M5N_MIRROR")) E.mirror = atoi(v);
     if (const char* v = env("M5N_WEXP")) E.wexp = atoi(v);
     if (const char* v = env("M5N_DN_DIRECT")) E.dn_direct = atoi(v);
@@ -5810,6 +5860,7 @@ int main(int argc, char** argv) {
     bool one_group = false;
     KlRef klr;
     const bool klon = env("M5N_KL") && atoi(env("M5N_KL"));
+    if (klon && dump.empty()) throw std::runtime_error("m5n: M5N_KL needs --dump DIR (the logits come to the host only then)");
     for (size_t rep = 0; rep < sweep.size(); ++rep) {
         klr.start(rep == 0 || sweep[rep].find("tok=") != std::string::npos);
         if (rep > 0) {   // a fresh conversation: the recurrent states to zero (K/V are written again position by position)
@@ -5874,6 +5925,8 @@ int main(int argc, char** argv) {
                     else if (k == "mu") E.mv_unr = atoi(v.c_str());
                     else if (k == "qg") E.mvq_g = atoi(v.c_str());
                     else if (k == "ms") E.mvs = atoi(v.c_str());
+                    else if (k == "jn") E.jn = atoi(v.c_str());
+                    else if (k == "gd") E.mv_grid = std::max(1, std::min(2, atoi(v.c_str())));
                     else if (k == "nr") g_nv4_rd = g_nv4_read && atoi(v.c_str());   // (M5N_NV4_READ=2: the reading with the 4-bit weights or not)
                     else if (k == "nv") g_nv4_on = g_nv4 & atoi(v.c_str());   // the 4-bit groups in use (of those M5N_NV4 loaded)
                     else if (k == "mi") E.mirror = atoi(v.c_str());
