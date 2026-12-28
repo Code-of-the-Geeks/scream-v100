@@ -5407,7 +5407,8 @@ class Served : public ServeEngine {
         const int row = lrow0[e] + r;
         for (auto& kc : en.k) {
             CK(cudaSetDevice(kc.dev));
-            CK(cudaMemcpy(lg.data() + kc.c * (VOCAB / 2), kc.w_logits + (size_t) row * (VOCAB / 2), (VOCAB / 2) * 4, cudaMemcpyDeviceToHost));
+            // per-card vocabulary segment (Widths::v0/vn) -- the same layout batch_logits uses; identical at N=2
+            CK(cudaMemcpy(lg.data() + kc.w.v0, kc.w_logits + (size_t) row * kc.w.vn, (size_t) kc.w.vn * 4, cudaMemcpyDeviceToHost));
         }
         return lg.data();
     }
@@ -5501,6 +5502,11 @@ class Served : public ServeEngine {
     };
     std::vector<TopBias> tbias;
     int bias_load(const std::vector<std::pair<int, float>>& bias) override {
+        if (en.nc != 2) {   // D19: the per-card bias rows are VOCAB/2-wide (two cards only)
+            static bool noted = false;
+            if (!noted) { noted = true; std::fprintf(stderr, "q4e: Q4E_PICK_TOP declined: card-side sampling needs exactly two cards -- host rows from here on (N=%d)\n", en.nc); }
+            return -1;      // ask() turns cards_ off for good, as designed
+        }
         int h = 0;
         while (h < (int) tbias.size() && tbias[(size_t) h].used) ++h;
         if (h == (int) tbias.size()) {
@@ -5535,6 +5541,11 @@ class Served : public ServeEngine {
         if (h >= 0 && h < (int) tbias.size()) tbias[(size_t) h].used = false;
     }
     bool top_rows(int p, int r0, int nrows, int k, int bias, const std::vector<int>& ids) override {
+        if (en.nc != 2) {   // D19 (owner 2026-12-28): card-side top-row sampling is hard-wired to two cards (tcs[2], VOCAB/2 rows)
+            static bool noted = false;
+            if (!noted) { noted = true; std::fprintf(stderr, "q4e: Q4E_PICK_TOP declined: card-side sampling needs exactly two cards -- host rows from here on (N=%d)\n", en.nc); }
+            return false;   // ask()'s halving loop degrades to cards_ = false, as designed
+        }
         if (nrows < 1 || k < 1 || k > TOP_BLOCK || (size_t) nrows * k * TOP_NB > TOP_KEYS || (int) ids.size() > TOP_IDS) return false;
         int row = lrow + r0;   // (as logits / batch_logits / batch_logits_row)
         if (p >= 0) {
