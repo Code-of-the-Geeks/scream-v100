@@ -9,7 +9,7 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 # `sudo -n nvidia-smi -pl`)
 export M5N_CHUNK="${M5N_CHUNK:-4096}"
 export M5N_READ_POWER="${M5N_READ_POWER-}"
-# the MTP head's drafts, offered only when it is sure enough: the same answers, code ~13 % faster (0: without it, 1.7 GB less RAM)
+# the MTP head's drafts, offered only when it is sure enough: the same answers, new code ~25 % faster (0: without it, 1.7 GB less RAM)
 export M5N_MTP="${M5N_MTP:-1}"
 # ... picked from the 65,536 most common tokens: a draft costs half as much (0: from the whole vocabulary; your own list: tools/mtp_tokens.py)
 export M5N_MTP_TOKENS="${M5N_MTP_TOKENS-$D/serve/mtp_tokens.bin}"
