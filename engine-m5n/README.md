@@ -251,8 +251,19 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
 - **Four waits between the windows are gone** (28 Dec, found in a trace of a reply through the server). A draft had the table of expert slots built again before every window; it is
   kept up to date now. A draft waited for the experts it did not find in VRAM; now it does without them (`M5N_MTP_HIT`) and up to three are fetched behind its back for later drafts. The candidates of a
   sampled token were sorted row by row with a wait each; now all the window's rows are sorted behind its last kernel (`M5N_TOPW`). And after a draft that fell the states went back in 64 copies a card, one card after the
-  other; now it is one kernel that nobody waits for (`M5N_KEEP1`). Together +4 % (2.8 to 6.3 % over the same 16 sampled replies), the same replies. `M5N_TAB_CHECK=2` compares every slot with the RAM before every prompt and
+  other; now it is one kernel that nobody waits for (`M5N_KEEP1`). Together +4.5 % (2.0 to 7.2 % over the same 16 sampled replies), the same replies. `M5N_TAB_CHECK=2` compares every slot with the RAM before every prompt and
   the slot table before every window, `M5N_ROWS_LOG` writes a hash of every kept row of logits: that is how the four were checked.
+- **The night of 28 Dec in one table** (server, 125 W, tok/s; without the head -> with everything above; every reply the same to the last character):
+
+  | | greedy, two rounds | sampled at 0.7, two seeds |
+  |---|---|---|
+  | new code | 110 / 112 -> **138 / 140** | 109 / 109 -> 129 / 138 |
+  | prose | 102 / 111 -> **111 / 127** | 97 / 108 -> 122 / 127 |
+  | another language | 112 / 112 -> **122 / 124** | 109 / 110 -> 118 / 119 |
+  | a file edited | 157 / 155 -> **164 / 163** | |
+  | arithmetic, step by step | | 111 / 115 -> **159 / 162** |
+
+  All 16 sampled replies, half of them with reasoning: +20 % on average. After a document of 108,000 tokens: a summary 84 -> 98, code 89 -> 99, a quote 128 -> 131.
 - **Sampled picks from the cards** (21 Dec). A sampled token's draw needs only the 64 highest logits (top-k / top-p / min-p over
   them, as Strata's sampler), but every token copied the whole 262,144-logit row to the host and searched it there. Now each card
   sorts its half's highest logits (`k_top_keys`: 64-bit keys, value bits made ordered and the lower id first, a bitonic sort
