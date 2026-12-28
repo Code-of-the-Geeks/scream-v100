@@ -5,7 +5,8 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
 - The model is a dense 30B in the `muse-glimmer` GGUF, with INT4 weights stored losslessly as Q4_K.
 - The math follows llama.cpp's `src/models/muse-glimmer.cpp`.
 - Meta's DFlash 2 drafter for the model runs on the cards too. A reply is the same with it and without it, only faster.
-- It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds.
+- It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds. It talks to the engine over
+  [Strata](https://github.com/Niko1221/Strata)'s line protocol, and the speed graphs on its monitor page come from Strata too.
 
 ## Speed (22 Dec 2026)
 

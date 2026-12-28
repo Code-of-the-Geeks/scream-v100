@@ -25,14 +25,15 @@
 ## ✨ What Scream P100 gives you
 
 - 🧠 **Nine big models on two retired Tesla P100 16 GB (2016), on seven engines built for them.**
-  - Six of the engines are written from scratch:
+  - 🌱 It all started with **[Strata](https://github.com/Niko1221/Strata)**: `strata-split-2` is our P100 port of its split engine, for **Qwen3.8-Flash-Next 125B** and
+    **Edge0-145B**. [What we use from Strata](#-it-started-with-strata)
+  - Six more are our own engines, written later for other models:
     - 🐧 `hy41` for Tencent's **Hy4.1 flash**, 220B, in its official INT4 (🆕 **new on GitHub**, test build);
     - ⚡ `q4e` for Alibaba's **Qwen4-35B-A3B**, for one chat or four at once;
     - 🌀 `m5n` for Mistral AI's **Mistral 5 Nano**, 95B, with up to 1M of context;
     - 🐋 `ds4` for **DeepSeek V4 Flash**, 284B, and **V4.1 Flash**, 552B (test build);
     - 🔆 `mg` for Meta's **Muse Glimmer 1.5**, a dense 30B with 1M of context on the cards;
     - 🦑 `ink2` for Thinking Machines' **Inkling 2 Mini**, 26B, on two cards or one.
-  - 🧠 `strata-split-2` is a P100 port of Strata's split engine, for **Qwen3.8-Flash-Next 125B** and **Edge0-145B**.
 - ⚡ **Fast on old cards:** Qwen4-35B-A3B writes **153 tok/s**, edits code at **300 / 312** and reads a 36k prompt at
   **2,067 tok/s** at 125 W a card (2,406 with the opt-in `Q4E_READ_POWER=185`): 3.6× llama.cpp's writing on the same two cards.
   Inkling 2 Mini writes 99.3 tok/s (7.6×) and reads 1,031. Mistral 5 Nano, a 95B MoE with about half of its experts in RAM, writes
@@ -80,7 +81,7 @@ Each row ran the same kinds of test:
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ²<br>**99.3** on its own prompts | 170.6 / 167.6 | 796 ²<br>**1,031** on a 4k prompt | 256k / 512k | small: the model is in VRAM | exact |
 | **`mg`**, our own engine<br>`engine-mg/` | [**Muse Glimmer 1.5**](engine-mg/README.md) · Q4_K (INT4)<br>Meta, 30B **dense** | **88** ⁹<br>52 without drafts | 162 ⁹ | **433** ⁹<br>401 on a 32.7k prompt<br>486 / 455 with `MG_READ_POWER=185` | **1M** | small: the model is in VRAM | KL 0.0009-0.003 against llama.cpp |
 | **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | **104** ⁶ | 115 ⁶ | **1,540** ⁶<br>1,100 on a 4.2k prompt<br>990 / 810 with `M5N_PF_HALF=0` (FP32) | **up to 1M** | ~52 GB free, 61 at 1M | KL 0.0003-0.0022 against llama.cpp, read in FP16 or FP32 (Q8_0 upload; 0.0001-0.0016 on BF16) |
-| **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
+| **`strata-split-2`**, our P100 port<br>of **Strata's** split engine<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
 | | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
 | | ⚠️ Qwen3.8-Flash-Next 125B · **fast** UD-Q4_K_XL<br>the Coder's experts, for code and English | 73.9 | 125.1 / 126.4 | 1,007 | 512k | 96 GB, or 32 GB | lossy |
 | | **Edge0-145B** · NVFP4<br>Edge0, Flash-Next with latent experts | 55.0 | 96.6 / 98.9 | 691 | 512k | 96 GB | exact |
@@ -139,17 +140,25 @@ level, not bit for bit ([docs/Q4E.md](docs/Q4E.md#two-tesla-m40-24-gb-sm_52)).<b
 code, an essay and reasoning, 300 tokens each, with the model's own draft head (V4: 39-41 without) or drafter (V4.1: 34-36 without); a 16,384-token prompt read at once. The CPU
 computes a third of a long prompt's experts. 64k is the longest context both were started with; the longest prompt read was 40,000 tokens. `-c 128k` to `-c 1m` are accepted but not yet run on the real models ([what they take](engine-ds4/README.md#a-longer-context)). V4.1's reading: a new text, nothing of it in VRAM or the page cache. ([DeepSeek V4 Flash](#-deepseek-v4-flash-and-v41-flash-test-build))
 
-The engines come from these places:
+### 🌱 It started with Strata
 
-| Engine | Where it comes from |
-|---|---|
-| **`strata-split-2`** (`engine/`) | A port of [Strata](https://github.com/Niko1221/Strata)'s all-cards split engine (from [sFNX](https://github.com/johnfink8/sfnx)) to the P100, served by Strata v0.2.9's server. One source, two builds: Flash-Next's (`bash build.sh`) and Qwen4-35B-A3B's (`MODEL=q35 bash build.sh`). What is ours and what is Strata's: [docs/PROVENANCE.md](docs/PROVENANCE.md). |
-| **`q4e`** (`engine-q4e/`) | **Not a Strata fork.** We wrote it from scratch for Qwen4-35B-A3B, for one conversation or several at once: its own CUDA engine and kernels, GGUF reader and engine line protocol, served by Strata v0.2.9's server. Qwen4-35B-A3B's default engine since 8 Dec 2026. |
-| **`ink2`** (`engine-inkling2/`) | **Not a Strata fork.** We wrote it from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. It uses llama.cpp only as a library, for the tokenizer and the picture encoder (mtmd, on the CPU). |
-| **`m5n`** (`engine-m5n/`) | **Not a Strata fork.** We wrote it from scratch for Mistral 5 Nano (NemoChonk-Nano-95B-A7B): every layer on both cards, the MXFP4 experts in page-locked RAM with a VRAM cache, its own kernels, prompt read in chunks, verify windows and the MTP head, served by its own OpenAI-compatible server. The model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description. |
-| **`mg`** (`engine-mg/`) | **Not a Strata fork.** We wrote it from scratch for Meta's Muse Glimmer 1.5, a dense 30B. Every layer runs on both cards, with f16 mat-vec kernels for windows of 1 to 8 tokens, Meta's DFlash 2 drafter on the cards, an f16 GEMM that grew out of q4e's and a FlashAttention-style kernel for reading, and a K/V ring on the sliding-window layers, so the full 1M context fits on the cards. It has its own OpenAI-compatible server that reads only what a turn adds. The model's math follows llama.cpp's `src/models/muse-glimmer.cpp`. |
-| **`ds4`** (`engine-ds4/`, test build) | **Not a Strata fork.** We wrote it from scratch for DeepSeek V4 Flash and V4.1 Flash: every layer on both cards, half of every expert on each, the 89 GB of experts in page-locked RAM with a quarter of them cached in VRAM, FP16 kernels, the CPU as a third processor (AVX-512 VNNI), the model's own draft head, served by its own OpenAI-compatible server. The models' math follows llama.cpp's `src/models/deepseek4.cpp` and `deepseek41.cpp`. |
-| **`hy41`** (`engine-hy41/`, test build) | **Not a Strata fork.** We wrote it from scratch for Tencent's Hy4.1 flash: every layer on both cards, half of every expert on each, the official INT4 experts in page-locked RAM with a quarter of them cached in VRAM, both processors computing the missing ones (AVX-512), the hybrid sparse attention, the Engram table on the SSD and the model's DFly drafter, served by its own OpenAI-compatible server. The model's math is checked against a plain NumPy implementation. |
+Scream P100 began with **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and its contributors. Our two P100s ran Strata first, and our first engine here,
+`strata-split-2`, is a P100 port of Strata's split engine, which is itself built from **[sFNX](https://github.com/johnfink8/sfnx)** by John Fink. That is where
+both cards working on every layer at once comes from, and every engine here still works that way.
+
+Later we wrote engines of our own, from scratch, for models that needed something different. Strata is still part of the project:
+its server runs `strata-split-2` and `q4e`, its picture encoder reads their pictures, and most of our newer engines speak its line protocol.
+**Thank you to Niko1221, John Fink and everyone who works on Strata and sFNX.** Without them there would be no Scream P100.
+
+| Engine | Where it comes from | What it uses from Strata |
+|---|---|---|
+| **`strata-split-2`** (`engine/`) | **Strata's engine, ported to the P100 by us.** Strata's all-cards split engine (from sFNX) with our P100 kernels and changes. One source, two builds: Flash-Next's (`bash build.sh`) and Qwen4-35B-A3B's (`MODEL=q35 bash build.sh`). What is ours and what is Strata's, file by file: [docs/PROVENANCE.md](docs/PROVENANCE.md). | **The engine itself**, its server (v0.2.9), tools and picture encoder |
+| **`q4e`** (`engine-q4e/`) | **Our own engine**, written from scratch for Qwen4-35B-A3B, for one conversation or several at once, with its own CUDA kernels and GGUF reader. Qwen4-35B-A3B's default engine since 8 Dec 2026. | **Its server** (v0.2.9), which gives q4e its API, tool calls and streaming; its line protocol and picture encoder |
+| **`ink2`** (`engine-inkling2/`) | **Our own engine**, written from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. It uses llama.cpp only as a library, for the tokenizer and the picture encoder (mtmd, on the CPU). | The idea of its split engine: both cards on every layer |
+| **`m5n`** (`engine-m5n/`) | **Our own engine**, written from scratch for Mistral 5 Nano (NemoChonk-Nano-95B-A7B): every layer on both cards, the MXFP4 experts in page-locked RAM with a VRAM cache, its own kernels, prompt read in chunks, verify windows and the MTP head, served by its own OpenAI-compatible server. The model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description. | Its line protocol, between our server and the engine |
+| **`mg`** (`engine-mg/`) | **Our own engine**, written from scratch for Meta's Muse Glimmer 1.5, a dense 30B. Every layer runs on both cards, with f16 mat-vec kernels for windows of 1 to 8 tokens, Meta's DFlash 2 drafter on the cards, an f16 GEMM that grew out of q4e's and a FlashAttention-style kernel for reading, and a K/V ring on the sliding-window layers, so the full 1M context fits on the cards. It has its own OpenAI-compatible server that reads only what a turn adds. The model's math follows llama.cpp's `src/models/muse-glimmer.cpp`. | Its line protocol, and the speed graphs of its monitor page |
+| **`ds4`** (`engine-ds4/`, test build) | **Our own engine**, written from scratch for DeepSeek V4 Flash and V4.1 Flash: every layer on both cards, half of every expert on each, the 89 GB of experts in page-locked RAM with a quarter of them cached in VRAM, FP16 kernels, the CPU as a third processor (AVX-512 VNNI), the model's own draft head, served by its own OpenAI-compatible server. The models' math follows llama.cpp's `src/models/deepseek4.cpp` and `deepseek41.cpp`. | Its line protocol, between our server and the engine |
+| **`hy41`** (`engine-hy41/`, test build) | **Our own engine**, written from scratch for Tencent's Hy4.1 flash: every layer on both cards, half of every expert on each, the official INT4 experts in page-locked RAM with a quarter of them cached in VRAM, both processors computing the missing ones (AVX-512), the hybrid sparse attention, the Engram table on the SSD and the model's DFly drafter, served by its own OpenAI-compatible server. The model's math is checked against a plain NumPy implementation. | Its line protocol, between our server and the engine |
 
 **Which one?**
 
@@ -739,7 +748,7 @@ Mean KL against llama.cpp's CPU path 0.0052 over 3,973 tokens. [What is differen
 
 🆕 **New on GitHub since 24 December 2026.**
 
-> ⚠️ **Test build, measured on one machine only** (two P100, two Xeon Bronze 3106, 99 GB of RAM). Nobody else has run it yet. Reports are welcome in the
+> ⚠️ **Test build, measured on one machine only** (two P100, two Xeon Bronze 3106, 99 GB of RAM). One report came from [another machine](engine-hy41/README.md#another-machine). More are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
 Tencent's **Hy4.1 flash** (December 2026: 220B parameters, a 155B MoE and a 63.5B Engram table) on two P100 16 GB, on `hy41` (`engine-hy41/`), written from
@@ -764,7 +773,7 @@ It replaces our November test build for the older Hy4 flash (27-28 tok/s writing
 
 ## 🔧 How it works
 
-This is `strata-split-2`. Our own engines split every layer over both cards too; what they do differently is in their guides
+This is `strata-split-2`, the P100 port of Strata's split engine. Our own engines split every layer over both cards too; what they do differently is in their guides
 ([q4e](docs/Q4E.md), [ink2](docs/INKLING2.md), [mg](engine-mg/README.md), [m5n](engine-m5n/README.md), [ds4](engine-ds4/README.md), [hy41](engine-hy41/README.md)).
 
 ```mermaid
@@ -888,8 +897,11 @@ If it saved you a GPU, or just some tokens per second, you can support the work 
 
 ## 🙏 Credits
 
-Built on **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and contributors, and on **[sFNX](https://github.com/johnfink8/sfnx)**
-by John Fink, the split-every-layer engine Strata ported. It also uses **ggml / llama.cpp** block formats and llama.cpp's
+Scream P100 started with **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and contributors, and with **[sFNX](https://github.com/johnfink8/sfnx)** by John Fink, the
+split-every-layer engine Strata's own is built from. `strata-split-2` is a port of Strata's engine, and Strata's server, tools,
+picture encoder and line protocol are still in use here ([what each engine uses](#-it-started-with-strata)). Thank you both.
+
+The project also uses **ggml / llama.cpp** block formats and llama.cpp's
 model descriptions, model files by **ISTA-DASLab**, **Unsloth**, **Edge0**, **Xylolabs** and **ggml-org**, and the models
 of **Tencent**, **Qwen**, **Mistral AI**, **DeepSeek**, **Meta** and **Thinking Machines**. Ideas came from KaneQuah/Kmic-68's llama.cpp
 fork, DeepInfer, Strata PR #4274 and Strata 0.2.12, JustVugg's Colibri engine notes, and a tester's UD-Q4_K_XL recipe.

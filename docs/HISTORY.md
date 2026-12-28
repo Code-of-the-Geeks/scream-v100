@@ -1,7 +1,7 @@
 # How the port came about
 
-This is the story of `strata-split-2`, our P100 port of Strata's split engine. The engines we wrote from scratch have their
-own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
+This is the story of `strata-split-2`, our P100 port of [Strata](https://github.com/Niko1221/Strata)'s split engine, and of how
+this project began. The engines we wrote later, from scratch, have their own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
 [INKLING2.md](INKLING2.md), `mg` for Muse Glimmer 1.5 in [engine-mg](../engine-mg/README.md), `m5n` for Mistral 5 Nano in
 [engine-m5n](../engine-m5n/README.md), `ds4` for DeepSeek V4 Flash and V4.1 Flash in [engine-ds4](../engine-ds4/README.md) and `hy41` for
 Hy4.1 flash in [engine-hy41](../engine-hy41/README.md).

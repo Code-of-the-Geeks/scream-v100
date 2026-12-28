@@ -5,7 +5,8 @@ Our own CUDA engine for Tencent's **Hy4.1 flash** on two 16 GB P100s: 220B param
 of them in VRAM, and the processors compute what is missing. Contexts of up to 512k, thinking,
 tool calls and pictures.
 
-Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. New on GitHub since 24 December 2026; it replaces our November test build
+Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. Our server talks to the engine over
+[Strata](https://github.com/Niko1221/Strata)'s line protocol. New on GitHub since 24 December 2026; it replaces our November test build
 for the older Hy4 flash.
 
 > ⚠️ **Test build, measured by us on one machine only.** One report came from [another](#another-machine). More are welcome in the

@@ -5,7 +5,8 @@ Our own CUDA engine for two DeepSeek models on two 16 GB P100s, with the experts
 - **V4.1 Flash** (the 1214 release): 552B, 40 layers of 384 experts, 6 a token, as ISTA DASLab's `IQ1_M` GGUF (121 GB), and beside it the Engram
   table, 197B more (111 GB), which stays on the disk. [Its own part of this page](#deepseek-v41-flash).
 
-Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us.
+Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us. Our server talks to the engine over
+[Strata](https://github.com/Niko1221/Strata)'s line protocol.
 
 > ⚠️ **Test build.** We measured it on one machine; one more has run V4.1 Flash since, [without a P100](#other-machines). Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
