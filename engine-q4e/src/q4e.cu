@@ -6028,8 +6028,37 @@ int serve_main(int argc, char** argv) {
 }
 }  // namespace q4e
 
+// Owner ruling 2026-12-28 (strict pins): the three bit-changing switches must be declared explicitly in
+// the environment -- unset or malformed values refuse to start the engine. No silent defaults.
+// Production values: Q4E_PF_G3=0, Q4E_PF_EH5=0, Q4E_PICK_TOP=0 (decisions log D1-D3).
+static int pins_check() {
+    struct Pin { const char* name; const char* vals; };
+    const Pin pins[] = {
+        { "Q4E_PF_G3", "01234567" },   // bitmask: which k_gemm3 products run (one digit 0-7)
+        { "Q4E_PF_EH5", "01" },        // exact-equality-history draft cache
+        { "Q4E_PICK_TOP", "01" },      // card-side top-row sampling
+    };
+    std::string miss, ill;
+    for (const Pin& p : pins) {
+        const char* v = std::getenv(p.name);
+        if (!v) { miss += (miss.empty() ? "" : ", "); miss += p.name; continue; }
+        std::string s(v);
+        if (!(s.size() == 1 && s.find_first_of(p.vals) != std::string::npos)) {
+            ill += (ill.empty() ? "" : ", "); ill += p.name; ill += "="; ill += s;
+        }
+    }
+    if (miss.empty() && ill.empty()) return 0;
+    std::fprintf(stderr, "q4e: refusing to start -- strict pins required (owner ruling 2026-12-28):\n");
+    if (!miss.empty()) std::fprintf(stderr, "q4e:   not set: %s\n", miss.c_str());
+    if (!ill.empty()) std::fprintf(stderr, "q4e:   malformed: %s (Q4E_PF_G3: one digit 0-7; Q4E_PF_EH5 and Q4E_PICK_TOP: 0 or 1)\n", ill.c_str());
+    std::fprintf(stderr, "q4e:   set them in the environment (Strata config env, profile json, or shell export);\n");
+    std::fprintf(stderr, "q4e:   production values: Q4E_PF_G3=0, Q4E_PF_EH5=0, Q4E_PICK_TOP=0 -- see docs/Q4E.md.\n");
+    return 1;
+}
+
 int main(int argc, char** argv) {
     using namespace q4e;
+    if (int pc = pins_check()) return pc;   // strict pins (owner ruling 2026-12-28): refuse before anything else happens
     // (13 Dec, issue #56) every kernel's code on the cards before the K/V takes what is left: with CUDA's lazy loading (the
     // default since 12.2) the read's kernels came in during the first prompt read and took ~35 MB a card the load had already given
     // away. CUDA_MODULE_LOADING set in the environment wins

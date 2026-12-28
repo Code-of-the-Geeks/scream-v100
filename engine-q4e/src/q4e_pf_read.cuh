@@ -1695,6 +1695,14 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
 #endif
 #ifdef Q4E_G3
     if (const char* e = std::getenv("Q4E_PF_G3")) g_g3 = std::atoi(e) & 7;
+    // D1 guard (owner): k_gemm3's templates hard-code the two-card FFH widths -- g3 stays off at N != 2 or
+    // under expert-parallel, with an explicit note (no silent forcing).
+    bool g3_ep = false;
+    for (const auto& kc : en.k) if (kc.w.ep) g3_ep = true;
+    if (g_g3 != 0 && (en.nc != 2 || g3_ep)) {
+        g_g3 = 0;
+        std::fprintf(stderr, "q4e: Q4E_PF_G3 forced to 0: k_gemm3 needs exactly two cards and no expert-parallel (N=%d, ep=%d)\n", en.nc, (int) g3_ep);
+    }
 #endif
     if (const char* e = std::getenv("Q4E_PF_MBT")) g_mbt = std::atoi(e) == 16 || std::atoi(e) == 64 ? std::atoi(e) : 32;   // expert tile slots
 #ifdef Q4E_TITAN
