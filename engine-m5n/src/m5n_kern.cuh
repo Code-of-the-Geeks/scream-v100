@@ -1985,6 +1985,29 @@ __global__ void __launch_bounds__(1024) k_top_keys(const float* __restrict__ x, 
         }
     for (int j = threadIdx.x; j < k; j += 1024) kout[(size_t) blockIdx.x * k + j] = s[j];
 }
+// ... of T rows at once (28 Dec; blockIdx.y): row r's floats at x + r * ld or its keys at kin + r * ld; its lists at kout + r * (blocks a row) * k
+__global__ void __launch_bounds__(1024) k_top_keys_T(const float* __restrict__ x, const unsigned long long* __restrict__ kin, int ld, int n,
+                                                     int base, int k, unsigned long long* __restrict__ kout) {
+    __shared__ unsigned long long s[2048];
+    const int b0 = blockIdx.x * 2048;
+    const size_t r0 = (size_t) blockIdx.y * ld;
+    for (int j = threadIdx.x; j < 2048; j += 1024) {
+        const int i = b0 + j;
+        unsigned long long key = 0ull;
+        if (i < n) key = x ? ((unsigned long long) ord_key(x[r0 + i]) << 32) | (unsigned long long) (~(uint32_t) (base + i)) : kin[r0 + i];
+        s[j] = key;
+    }
+    __syncthreads();
+    for (int size = 2; size <= 2048; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int t = threadIdx.x, i = 2 * t - (t & (stride - 1)), j = i + stride;
+            const bool desc = (i & size) == 0;
+            const unsigned long long a = s[i], b = s[j];
+            if (desc ? a < b : a > b) s[i] = b, s[j] = a;
+            __syncthreads();
+        }
+    for (int j = threadIdx.x; j < k; j += 1024) kout[((size_t) blockIdx.y * gridDim.x + blockIdx.x) * k + j] = s[j];
+}
 // out[i] = x[ids[i] - base] for the ids in [base, base + n), others untouched
 __global__ void k_gather_row(const float* __restrict__ x, int base, int n, const int* __restrict__ ids, int m, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

@@ -248,6 +248,11 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   rows (100 MB more a card). And of the rows folded into the head's memory only the last goes through its attention and experts. Two drafts: 2.5 -> 1.24 ms, and as many of them stand. Through the
   server at 125 W, the whole vocabulary -> the common tokens: new code 124-128 -> 134-135 tok/s, prose 102-116 -> 106-122, another language 113 -> 118-119, a file edited 159 -> 163; sampled with and without
   reasoning +6.4 % on average over 16 replies (3.6 to 9.8 %). Every reply the same to the last character. If you write mostly in a language that is not in the list, count your own texts.
+- **Four waits between the windows are gone** (28 Dec, found in a trace of a reply through the server). A draft had the table of expert slots built again before every window; it is
+  kept up to date now. A draft waited for the experts it did not find in VRAM; now it does without them (`M5N_MTP_HIT`) and up to three are fetched behind its back for later drafts. The candidates of a
+  sampled token were sorted row by row with a wait each; now all the window's rows are sorted behind its last kernel (`M5N_TOPW`). And after a draft that fell the states went back in 64 copies a card, one card after the
+  other; now it is one kernel that nobody waits for (`M5N_KEEP1`). Together +4 % (2.8 to 6.3 % over the same 16 sampled replies), the same replies. `M5N_TAB_CHECK=2` compares every slot with the RAM before every prompt and
+  the slot table before every window, `M5N_ROWS_LOG` writes a hash of every kept row of logits: that is how the four were checked.
 - **Sampled picks from the cards** (21 Dec). A sampled token's draw needs only the 64 highest logits (top-k / top-p / min-p over
   them, as Strata's sampler), but every token copied the whole 262,144-logit row to the host and searched it there. Now each card
   sorts its half's highest logits (`k_top_keys`: 64-bit keys, value bits made ordered and the lower id first, a bitonic sort
@@ -496,6 +501,7 @@ To test writing deep in a conversation without reading it every time, `M5N_STATE
 | `M5N_MTP`, `M5N_MTP_ROWS` | head loaded, 1024 | 0: skip the MTP head (saves 1.7 GB RAM and ~40 expert slots a card); the head's own short memory in positions |
 | `M5N_MTP_SURE`, `M5N_MTP_TAIL` | 1, 64 | the server: the head's drafts offered by its own certainty (0: by how the last ones fared); so many of the prompt's last tokens in the head's memory (0: it starts with the reply, at most 256). The same replies |
 | `M5N_MTP_TOKENS` | `serve/mtp_tokens.bin` | the tokens the head may draft, a bit each (`tools/mtp_tokens.py` makes the file from your own texts); 0: the whole vocabulary. The same replies |
+| `M5N_MTP_HIT`, `M5N_TOPW`, `M5N_KEEP1` | 1 | 0: a draft waits for all its experts; a sampled token's candidates row by row; the states back in 64 copies a card. The same replies |
 | `M5N_NUMA_STRICT` | 1 | the experts of each card strictly in the RAM of its own processor: a full page cache gives way. 0: Linux may put a part of them on the other processor when the page cache fills the first, and long prompts are read up to 8 % slower, another part after every start |
 | `M5N_EFFORT`, `M5N_TEMP`, `M5N_TOP_P` | high, 0.7, 0.95 | the server's defaults when a request sets none |
 | `M5N_WIN`, `M5N_DRAFTS`, `M5N_MTP_K`, `M5N_SWEEP`, `M5N_OLD` | – | the test program: verify windows, known drafts, MTP drafts, several runs, phase 1 kernels |

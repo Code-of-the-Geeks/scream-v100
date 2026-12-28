@@ -575,6 +575,23 @@ __global__ void __launch_bounds__(256, 2) k_exp_dnc_W(PfExp E, const PfTile* __r
         for (int m = 0; m < M; ++m) ey[(size_t) row[m] * LAT + 128 * g + threadIdx.x] = r[m] * wsel[row[m]];
 }
 
+// 28 Dec: a window's states after position a (ssave / csave rows) back into the live ones, all the GDP blocks at once: 16 KiB a block of threads
+struct KeepE {
+    float4 *S, *cv;
+    const float4 *ss, *cs;
+};
+constexpr int KEEP_S = GHC * GV * GK / 4, KEEP_C = GCH_C * 3 / 4, KEEP_P = (KEEP_S + 1023) / 1024 + (KEEP_C + 1023) / 1024;
+static_assert(GHC * GV * GK % 4 == 0 && GCH_C * 3 % 4 == 0, "k_keep moves 16 bytes at a time");
+__global__ void k_keep(const KeepE* __restrict__ tab, int a) {
+    const KeepE e = tab[blockIdx.y];
+    const int ps = (KEEP_S + 1023) / 1024, q = blockIdx.x;
+    const bool st = q < ps;
+    const int n = st ? KEEP_S : KEEP_C, i0 = (st ? q : q - ps) * 1024;
+    const float4* const from = st ? e.ss + (size_t) a * KEEP_S : e.cs + (size_t) a * KEEP_C;
+    float4* const to = st ? e.S : e.cv;
+    for (int i = i0 + (int) threadIdx.x; i < min(n, i0 + 1024); i += blockDim.x) to[i] = from[i];
+}
+
 // 27 Dec night: how sure the MTP head is of its draft. AMB blocks add up exp(l - max) over a card's half of the logits, one warp adds the
 // AMB sums: out[2] = log(sum of exp) of the half. The host puts the two halves together: p = 1 / (exp(o0 - max) + exp(o1 - max))
 __global__ void __launch_bounds__(256) k_lse_p(const float* __restrict__ l, int n, const float* __restrict__ am, float* __restrict__ part) {
