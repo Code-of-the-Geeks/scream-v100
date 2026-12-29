@@ -521,7 +521,7 @@ as designed).
 - Numbers (bench.py, fixtures strata-fx-v029; stock 300 W — cards drew 68-78 W, the cap never
   binding; 32-44 °C): writing median **90.4** (90.31/90.53/90.40, ±0.1 %; per-prompt 84.2-98.9);
   edits py **122.95** / md **121.5** (draft acceptance ~95.7 %, verify ~95.5 ms/round); 38.8k
-  cold read **1,708.2** (25.4 s wall); write-after **77.3**. N=3 first run: passed 2026-12-29 on this branch — the N=3 section at the end of these notes.
+  cold read **1,708.2** (25.4 s wall); write-after **77.3**. N=3 first run: passed 2026-12-29 — the N=3 section at the end of these notes.
 - Run history (full evidence in the genz840 overnight decision log): run-1 died to an ssh drop
   whose EXIT trap mislabelled it "HW abort" (heretic untouched — verified); a fetch-gate bug
   (comparing current sizes against preflight-partial sizes) fixed to consecutive-sample
@@ -549,7 +549,7 @@ acceptance 96.98%, verify ~73 ms/round vs ~95.5 ms at N=2 — the thinner per-ca
 verify round faster than the third host-ring leg costs. The q4e nway "capacity play, not a speed
 play" precedent does not transfer to base FNX.
 
-Two load-time guards had to be fixed to get there — the engine layers them:
+Two fixes had to be made to get there — the engine layers them:
 1. The dp4a moe kernels tile columns in 64s (p100_moe.cu:607); card_split.hpp dealt FF in
    32-value blocks (n=3: 224/224/192 — only n=2's 320 was 64-compatible; n=4/6/8 latently off).
    4b44350: FF dealt in whole 64-value units, first cards one unit more when uneven — n=3 gives
