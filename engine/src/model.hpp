@@ -83,10 +83,10 @@ constexpr size_t LAT_BLOB = 1935376, LAT_TAIL = 1935360;
 constexpr float NVFP4_PRE = 16.0f;
 
 static_assert(ncard_ok(NCARD), "FNX_NCARD: 1 (Task H, one GPU), 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
-// the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
-// evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
-// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+// the widest FF slice a card gets: FF in whole 64-value units (card_split.hpp's ff_lo / ff_hi — the dp4a moe kernels
+// tile columns in 64s, checked against this in Model::Model): what the down kernels' per-card buffers are sized for.
+// 320 on two cards, 256 on three, 192 on four, 128 on six, 128 on eight
+constexpr int FF_CARD_MAX = (FF + 64 * NCARD - 1) / (64 * NCARD) * 64;
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");

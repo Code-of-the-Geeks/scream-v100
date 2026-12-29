@@ -1731,7 +1731,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c) {
         const std::string slice = "card " + std::to_string(c) + "'s FF slice [" + std::to_string(ffparts[c][0]) + ", " +
                                   std::to_string(ffparts[c][1]) + ")";
-        if (ffparts[c][0] % 32 || ffparts[c][1] % 32) throw std::runtime_error("fnx: " + slice + " is not whole 32-value blocks");
+        if (ffparts[c][0] % 64 || ffparts[c][1] % 64) throw std::runtime_error("fnx: " + slice + " is not whole 64-value units");
         if (ffparts[c][1] - ffparts[c][0] > FF_CARD_MAX)
             throw std::runtime_error("fnx: " + slice + " is wider than FF_CARD_MAX (" + std::to_string(FF_CARD_MAX) + ")");
         if (ffparts[c][0] != (c ? ffparts[c - 1][1] : 0)) throw std::runtime_error("fnx: " + slice + " does not start where the last ended");
