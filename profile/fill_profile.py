@@ -45,7 +45,7 @@
 --exe        the engine, if build.sh was run with another build directory (default build/split/strata-split-2; with
              --ram 32, and --ram 64 with --model q4_k_xl, the low-RAM engine, build-32g/split/strata-split-2 from
              'bash build.sh --32g')
---gpu        the two P100 as nvidia-smi numbers them (default "0,1")
+--gpu        the cards as nvidia-smi numbers them, any number of distinct ones (default "0,1")
 --ram        96 (default): the template as it is; 64: the 64 GB mode. With IQ3_S (README, "64 GB of RAM"): FNX_PLE_RAM=0,
              FNX_EXPERT_DYN_GIB=13, --max-context 262144 without YaRN, --conversation-cache-mib 2000. With --model q4_k_xl
              (docs/GUIDE.md, "UD-Q4_K_XL on 64 GB"; exact, not with --fast): FNX_SSD_EXPERTS=1, FNX_SSD_RAM_GIB (--ssd-ram-gib,
@@ -190,8 +190,10 @@ def main():
     if a.fast and a.route_prior != "0":
         sys.exit("--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out")
     cards = a.gpu.split(",")
-    if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
-        sys.exit("--gpu: two different card numbers, e.g. 0,1")
+    # flash-next-n3 (2026-12-29): N-card wiring — any number of distinct card numbers; the engine
+    # itself refuses at load when the device count does not match its NCARD (model.cpp).
+    if not all(c.strip().isdigit() for c in cards) or len(set(c.strip() for c in cards)) != len(cards):
+        sys.exit("--gpu: distinct card numbers, e.g. 0,1 or 0,1,2")
     template, files = MODELS[a.model]
     if a.engine is None:   # Qwen4-35B-A3B on q4e unless --engine split
         a.engine = "q4e" if a.model == "qwen4_35b" else "split"
