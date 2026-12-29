@@ -12,7 +12,8 @@
 #
 # --p5000: the same sources for two Quadro P5000 (sm_61, docs/Q4E.md#two-quadro-p5000-16-gb) into build-p5000/. GP104's FP16
 # arithmetic runs at 1/64 of f32, so the prompt path's tiles and products are f32 there (k_gemm32); the decode windows were f32
-# already. The P100 build (default, sm_60) is unchanged. CUDA 12.x: CUDA 12.0 cannot build q4e's host code with the profiles'
+# already. The default build is the fork's sm_70 (V100) one; --p5000 defaults to sm_61, so ARCH is optional there. CUDA 12.x:
+# CUDA 12.0 cannot build q4e's host code with the profiles'
 # compiler, and scripts/toolchain.sh picks g++-12 / 13 / 14 by the toolkit's version.
 #
 # The P100 build (sm_60) runs engine-mg/tools/sassfix.py between ptxas and fatbinary: it takes the register bank conflicts out of the
@@ -33,10 +34,12 @@ case "${1:-}" in
   "") ;;
   *) die "unknown option '$1' (the only one is --p5000)" ;;
 esac
-ARCH=${ARCH:-sm_70}
 if [ "$P5000" = 1 ]; then
+  ARCH=${ARCH:-sm_61}
   [ "$ARCH" = sm_60 ] || [ "$ARCH" = sm_61 ] || die "ARCH=$ARCH: sm_60 or sm_61"
   ARCH=sm_61
+else
+  ARCH=${ARCH:-sm_70}
 fi
 QARCH=60
 [ "$ARCH" = sm_61 ] && QARCH=61
