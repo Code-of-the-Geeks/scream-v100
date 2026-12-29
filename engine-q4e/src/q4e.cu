@@ -3241,9 +3241,11 @@ struct Engine {
             mark(kc, "w_hc_mix");
             const int M = kc.w.vn;   // the card's output rows, from w.v0
             if (skip("head")) return;
-            if (kc.out.q8)   // a Q8_0 head (UD-Q5_K_XL): the window's Q8_0 product
-                bq8(kc, kc.out, kc.w_mixed, N, kc.w_logits, M);
-            else if (s_T >= 3 && !off("bkexact"))   // 5 Dec: the exact T from 3 on (T 3 / 5 -0.07 / -0.2 ms); T 1 lost 0.09 ms with it
+            if (kc.out.q8) {   // Q8_0 head: per-token mv() (k_mv_q8s), the decode head path; bq8/gq8 is not used here
+                const int nt = s_T > 0 ? s_T : 1;
+                for (int t = 0; t < nt; ++t)
+                    mv(kc, kc.out, kc.w_mixed + (size_t) t * N, kc.w_logits + (size_t) t * M);
+            } else if (s_T >= 3 && !off("bkexact"))   // 5 Dec: the exact T from 3 on (T 3 / 5 -0.07 / -0.2 ms); T 1 lost 0.09 ms with it
                 with_T([&](auto tt) {   // T exact: G x T sums a lane (Q4E_OFF=bkexact: room for 8)
                     constexpr int T = decltype(tt)::value;
                     k_bk<T_Q6_K, 4, T><<<(M + 127) / 128, 256, 0, kc.st>>>(kc.out.d, kc.out.rb, N, kc.w_mixed, N, kc.w_logits, M, M, kc.d_T);
