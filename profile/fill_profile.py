@@ -192,7 +192,8 @@ def main():
     cards = a.gpu.split(",")
     # --gpu takes any number of distinct card numbers; the engine itself refuses at load when
     # the device count does not match its NCARD (model.cpp).
-    if not all(c.strip().isdigit() for c in cards) or len(set(c.strip() for c in cards)) != len(cards):
+    stripped = [c.strip() for c in cards]
+    if not all(c.isdecimal() for c in stripped) or len(set(int(c) for c in stripped)) != len(stripped):
         sys.exit("--gpu: distinct card numbers, e.g. 0,1 or 0,1,2")
     template, files = MODELS[a.model]
     if a.engine is None:   # Qwen4-35B-A3B on q4e unless --engine split
