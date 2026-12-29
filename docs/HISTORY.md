@@ -106,6 +106,15 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **29 Dec 2026:** 🚀 **First Flash-Next run on the base engine + merged-tree re-bench.**
+  `sync/upstream-2026-12-28` (upstream through `5d92a63`, packets A–E) served Qwen3.8-Flash-Next
+  GSQ-RCO IQ3_S (83.6 GB, expert RAM offload, `--spec 4 --lookup 15`, YaRN ×2 → 524,288) on
+  2× V100 through the base `strata-split-2`: writing median **90.4** tok/s, edits **122.95** py /
+  **121.5** md, 38.8k cold read **1,708.2**; every gate passed (selftest both cards, 391 exact,
+  temp-0 determinism). Same window: q4e reproduced its 17 Dec writing median (223.3 vs 223.6),
+  edits +6 % in both arms, and `Q4E_PF_QSA2` confirmed prefill-only (+2.8 % on the read, decode
+  flat). Engineering log: NOTES §18. N=3 (base FNX + Flash-Next) is untested in this repo —
+  exploration branch `flash-next-n3` opened.
 - **28 Dec 2026:** 🌀 **Mistral 5 Nano: the MTP head pays, and prompts are read up to 10 % faster.** At 125 W.
     - **Writing**, every reply the same to the last character. The head offers a draft only when its own certainty is worth the longer window (`M5N_MTP_SURE`), drafts from the 65,536 most common tokens
       (`M5N_MTP_TOKENS`, half the cost), and four waits between the windows are gone. Through the server, without the head -> now: new code 110 / 112 -> **138 / 140 tok/s**, prose 102 / 111 -> 111 / 127, a file edited

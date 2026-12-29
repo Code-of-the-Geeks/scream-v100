@@ -106,25 +106,47 @@ cards drew 68–78 W, the cap never binding):
 | 38.8k-token read (cold) | **1,708.2** |
 | write after that read | **77.3** |
 
-Draft acceptance ~95.7% on the edit prompts. N=3 is not offered by this repo's build (2-card base,
-4-card POC only). Numbers and method: the benchmarks park (`qwen3.8-flash-next.md`, 2026-12-29).
+Draft acceptance ~95.7% on the edit prompts. This run is N=2: base-FNX + Flash-Next at N=3 is
+untested in this repo (the CMake path ships a 2-card base and a 4-card POC; a 3-card path exists
+only as an unmerged downstream patch set) — the q4e engine's 3-card serving is proven (17 Dec
+entry above), and a `flash-next-n3` exploration branch was opened 29 Dec 2026. Numbers and
+method: the benchmarks park (`qwen3.8-flash-next.md`, 2026-12-29).
 
 ## Quick start (CUDA 12.9, host g++-13)
 
+Base engine (`strata-split-2` — the `FNX_ARCH=60` compute paths built for sm_70, NOTES §1):
+
 ```bash
 git clone https://github.com/Code-of-the-Geeks/scream-v100.git && cd scream-v100
-make -f Makefile.v100 -j4    # build-v100/strata-split-2, ~40 min (kernels_p2 ~25 min)
+# GG = a llama.cpp tree for the engine headers. The default ../ggml-pinned is a sibling
+# checkout a fresh clone does not have — point GG at a tree you keep (3cf03257 worked).
+# MODEL: q35 (default, Qwen4-35B-A3B kernels) or fnx (Flash-Next family, FNX_Q35=0).
+make -f Makefile.v100 GG=/path/to/llama.cpp MODEL=q35 -j4   # -> build-v100/strata-split-2
 ```
 
-Model: [Unsloth Qwen4-35B-A3B UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
-(36 GB merged single file, Apache-2.0, sha256 `fbb5c8fd...9f595b` verified). Serve through Strata
-v0.2.9's server with a terminal config pointing `exe` at `strata-split-2` — working config, unit
-file and the Strata serve patches: [tools/v100/serve/](tools/v100/serve/) and
-[patches/serve/](patches/serve/). Bench kit: [tools/v100/](tools/v100/) (`bench.py`, `drive.py`,
-`mkvocab.py`, `mkneedle.py`). Runtime for two cards:
-`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 CUDA_MODULE_LOADING=EAGER` plus upstream's
-2x P100 profile (`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) and `FNX_PLE_RAM=1`; `FNX_SELFTEST=1`
-once per build.
+`-j4` is the safe default (~40 min, kernels_p2 dominates); edouble's 128 GB box built `-j12`
+in 16.3 min. Build into a fresh OUT dir — the Makefile does not track .cuh dependencies (NOTES
+follow-up), and a stale dir can hide header changes.
+
+Model (Qwen4): [Unsloth Qwen4-35B-A3B UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+(36 GB merged single file, Apache-2.0, sha256 `fbb5c8fd...9f595b` verified). Flash-Next (the
+first run above): [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
+`IQ3_S/` 2 shards (83.6 GB) + the family-level packed MTP (`Strata-data/mtp/rt`, quantization-
+independent) + `--draft-vocab engine/data/draft_vocab_sl.bin`.
+
+Serve through Strata v0.2.9's server with a terminal config pointing `exe` at `strata-split-2` —
+working config, unit file and the Strata serve patches: [tools/v100/serve/](tools/v100/serve/)
+and [patches/serve/](patches/serve/). Bench kit: [tools/v100/](tools/v100/) (`bench.py`,
+`drive.py`, `mkvocab.py`, `mkneedle.py`). Runtime for two cards:
+`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 CUDA_MODULE_LOADING=EAGER` (lazy module
+loading deadlocks the spinning kernels) plus the profile's env: upstream's 2x P100 profile
+(`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) and `FNX_PLE_RAM=1` fits the 36 GB Qwen4 file on two
+16 GB cards; IQ3_S (83.6 GB) needs expert RAM offload instead (`--ram 96` →
+`FNX_EXPERT_RAM_GIB=29.0`, routed experts ranked by `expert-routes.bin`); `FNX_SELFTEST=1` once
+per build. The q4e engine ([docs/Q4E.md](docs/Q4E.md)) builds separately:
+`CUDA=/usr/local/cuda-12.9 HOSTCXX=g++-13 ARCH=sm_70 bash engine-q4e/build.sh` — pin both
+explicitly (edouble has no nvcc on PATH, `/usr/local/cuda` is 13.2, which build.sh rejects, and
+the default g++ 15.2 is above CUDA 12.x's gcc_max=14).
 
 ## What the port changed
 
