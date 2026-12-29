@@ -106,10 +106,7 @@ cards drew 68–78 W, the cap never binding):
 | 38.8k-token read (cold) | **1,708.2** |
 | write after that read | **77.3** |
 
-Draft acceptance ~95.7% on the edit prompts. This run is N=2: base-FNX + Flash-Next at N=3 is
-untested in this repo (the CMake path ships a 2-card base and a 4-card POC; a 3-card path exists
-only as an unmerged downstream patch set) — the q4e engine's 3-card serving is proven (17 Dec
-entry above), and a `flash-next-n3` exploration branch was opened 29 Dec 2026. Numbers and
+Draft acceptance ~95.7% on the edit prompts. This run is N=2. N=3 on the same branch and fixtures is proven (29 Dec window, 10:08-10:15 UTC): writing **101.7**, edits **154.5** py / **164.55** md, 38.8k read **1,821.3** — every test above N=2; the branch carries the two split fixes that run needed (64-value-unit FF dealing, FF_CARD_MAX re-derivation). The q4e engine's 3-card serving was already proven (17 Dec entry above). Numbers and
 method: the benchmarks park (`qwen3.8-flash-next.md`, 2026-12-29).
 
 ## Quick start (CUDA 12.9, host g++-13)

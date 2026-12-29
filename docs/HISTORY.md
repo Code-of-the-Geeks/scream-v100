@@ -106,6 +106,12 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **29 Dec 2026:** N=3 first run on edouble (3×V100, branch `flash-next-n3`): the FF dealing now
+  splits in whole 64-value units — the dp4a moe kernels tile columns in 64s, and the old 32-block
+  dealing left every card count above 2 off-compliant (only n=2's 320 was compatible);
+  `FF_CARD_MAX` and the load-time slice guard re-derived to match. The 3-card window passed all
+  gates: writing 101.7, edits 154.5 py / 164.55 md, 38.8k read 1,821.3 — every test above the
+  N=2 run; the verify round got faster (~95.5 → ~73 ms) than the third ring leg costs.
 - **29 Dec 2026:** 🚀 **First Flash-Next run on the base engine + merged-tree re-bench.**
   `sync/upstream-2026-12-28` (upstream through `5d92a63`, packets A–E) served Qwen3.8-Flash-Next
   GSQ-RCO IQ3_S (83.6 GB, expert RAM offload, `--spec 4 --lookup 15`, YaRN ×2 → 524,288) on

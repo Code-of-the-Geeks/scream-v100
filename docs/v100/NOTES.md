@@ -521,10 +521,7 @@ as designed).
 - Numbers (bench.py, fixtures strata-fx-v029; stock 300 W — cards drew 68-78 W, the cap never
   binding; 32-44 °C): writing median **90.4** (90.31/90.53/90.40, ±0.1 %; per-prompt 84.2-98.9);
   edits py **122.95** / md **121.5** (draft acceptance ~95.7 %, verify ~95.5 ms/round); 38.8k
-  cold read **1,708.2** (25.4 s wall); write-after **77.3**. N=3 untested for base FNX +
-  Flash-Next in this repo (the CMake path ships 2-card base / 4-card POC; 3-card exists only as
-  an unmerged downstream patch set; q4e's 3-card serving is proven — README 17 Dec entry) —
-  exploration branch `flash-next-n3` opened.
+  cold read **1,708.2** (25.4 s wall); write-after **77.3**. N=3 first run: passed 2026-12-29 on this branch — the N=3 section at the end of these notes.
 - Run history (full evidence in the genz840 overnight decision log): run-1 died to an ssh drop
   whose EXIT trap mislabelled it "HW abort" (heretic untouched — verified); a fetch-gate bug
   (comparing current sizes against preflight-partial sizes) fixed to consecutive-sample
@@ -536,3 +533,35 @@ as designed).
   CMake path is P100/AMD. Run-4 clean (this section).
 - Teardown verified: engine stopped, cards 0/1 back at 0 MiB; heretic (nemochonk-minion,
   :8093) stub-gate restarted and serving (HTTP 200 on its tailnet bind); q4e prod untouched.
+
+
+## N=3 first run (2026-12-29, edouble 3×V100, branch flash-next-n3)
+
+Window 10:08-10:15 UTC, RC-0, stock 300 W (no root on the box — caps not applied; caption every
+row). IQ3_S 83.6 GB + mtp-rt, `--ram 96 --expert-ram 29.0`, host-ring, spec 4 / lookup 15,
+fixtures v029, bench.py unmodified. Gates passed: selftest all 3 cards, sanity 391 exact,
+determinism, no degeneration.
+
+Numbers (median / mean of 3): fresh writing **101.7** (100.63 / 102.35 / 101.72), edits py
+**154.5** / md **164.55**, 38.8k read **1,821.3** (23.6 s wall), write-after **92.4** — every
+test above the N=2 run above: writing +12.5%, edits +25.7% / +35.4%, read +6.6%. Md-edit draft
+acceptance 96.98%, verify ~73 ms/round vs ~95.5 ms at N=2 — the thinner per-card slices make the
+verify round faster than the third host-ring leg costs. The q4e nway "capacity play, not a speed
+play" precedent does not transfer to base FNX.
+
+Two load-time guards had to be fixed to get there — the engine layers them:
+1. The dp4a moe kernels tile columns in 64s (p100_moe.cu:607); card_split.hpp dealt FF in
+   32-value blocks (n=3: 224/224/192 — only n=2's 320 was 64-compatible; n=4/6/8 latently off).
+   4b44350: FF dealt in whole 64-value units, first cards one unit more when uneven — n=3 gives
+   256/192/192; the matches/all_sound/ncard_ok static_asserts verify the rule at compile time.
+2. FF_CARD_MAX (model.hpp) sized the down kernels' per-card buffers off the old 32-granularity
+   (224 at n=3). 8f58a6e: re-derived as ceil(FF/(64·NCARD))·64 (256 at n=3; 320 at n=2
+   unchanged); the load-time slice guard now checks %64. SH_MAXF/DN_MAXB derive the same values
+   as before; the dense-FF rule (ffd_lo, 32 blocks) is untouched — no evidence it needs 64s.
+
+Placement: card 0 weights 10.24 GiB (experts 4.72; it carries the wider 256-column FF slice),
+cards 1/2 8.23 GiB (experts 3.54 each); 14,599 of 24,576 routed experts in RAM (29.0 GiB).
+Vitals far under the stock cap throughout (78.4 / 72.0 / 56.3 W during the long test). Teardown
+clean; heretic (:8093) restored and verified serving at 10,297 MiB. Full numbers, deltas and
+evidence: the benchmarks park (qwen3.8-flash-next.md, 2026-12-29) and `edouble-stage/
+fnx-n3-window*` on edouble.
