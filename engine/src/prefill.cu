@@ -1664,9 +1664,10 @@ void Engine::d2_pf_finish() {
     for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
     // what a card did not sum itself comes from the other one
     // DFlash2 is a Qwen4 (FNX_Q35) feature — sfnx.cpp constructs and attaches it only under
-    // #if FNX_Q35 and FNX_DFLASH2=<gguf>, and its row exchange is two-participant
-    // (pf_have[1 - c]): with MODEL=fnx, d2_ is always null, so at other counts this body
-    // compiles as unreachable code and refuses at runtime.
+    // #if FNX_Q35 and FNX_DFLASH2=<gguf>, and its constructor refuses every count but two (the
+    // prompt row exchange is two-participant, pf_have[1 - c]): with MODEL=fnx, d2_ is always
+    // null, and at other counts the drafter never attaches, so the guard below is a second
+    // layer, not the gate.
     if constexpr (NCARD != 2) throw std::runtime_error("d2_pf_finish: two cards only (DFlash2 is Q35-only and two-participant)");
     bool whole = true;
     for (int c = 0; c < NCARD && whole; ++c) {

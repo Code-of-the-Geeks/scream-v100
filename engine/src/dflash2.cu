@@ -486,6 +486,9 @@ void d2_ingest(const Dflash2& d2, const D2Card& d, const float* cx, int T, const
 
 // ---- the loader
 Dflash2::Dflash2(const Model& m, const std::string& gguf) : g(gguf) {
+    // the prompt row exchange is two-participant (pf_have[1 - c]): refuse any other count here,
+    // at attach time, the way FNX_LAT_SPLIT is refused at Model load (model.cpp)
+    if (NCARD != 2) throw std::runtime_error("dflash2: two cards only (the prompt row exchange is two-participant)");
     if (m.cards.size() != (size_t) NCARD) throw std::runtime_error("dflash2: a model on " + std::to_string(NCARD) + " cards");
     const auto num = [&](const char* key, long long want) {
         if (!g.has(key)) throw std::runtime_error(std::string("dflash2: the file has no ") + key);
