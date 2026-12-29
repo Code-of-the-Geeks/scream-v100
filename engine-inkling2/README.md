@@ -1,6 +1,6 @@
 # engine-inkling2: `ink2`, Inkling 2 Mini on two Tesla P100
 
-**Not a Strata fork:** an engine written from scratch for Thinking Machines' Inkling 2 Mini (no Strata code; llama.cpp only as a library for the tokenizer and the picture encoder). The Strata-derived engine of Scream P100 is the Flash-Next one, `engine/` on `main`. `ink2` runs Inkling 2 Mini (26.4B looped MoE, NVFP4 experts) on two Tesla P100 16 GB: both
+Our own engine, written from scratch for Thinking Machines' Inkling 2 Mini (llama.cpp is linked as a library for the tokenizer and the picture encoder). The idea of both cards working on every layer comes from [Strata](https://github.com/Niko1221/Strata)'s split engine, where Scream P100 started; our port of that engine is in [`engine/`](../engine/). `ink2` runs Inkling 2 Mini (26.4B looped MoE, NVFP4 experts) on two Tesla P100 16 GB: both
 cards on every layer at once, the whole model in VRAM, two drafters (DFlash 2 by default since 27 Nov, 8 % faster writing than DSpark, 15 % in English; DSpark) and prompt-lookup drafts, an OpenAI-compatible server
 with tool calls, pictures and a reasoning budget by effort (27 Nov). Fresh writing 72 tok/s (97 with drafts), edits ~170,
 reading ~1,030 tok/s at 4k and ~800-825 at 35-38k, writing at a depth of 240k 42 tok/s with drafts, 43.5 without (27 Nov, 185 W a
@@ -15,10 +15,16 @@ write together, 121 / 136 tok/s in all with 2 / 4 (`ink2_tpb`, alone bit for bit
 (`ink2_pp`, a pipeline), each answer the same as alone.
 **Lighter reading** (2 Dec, opt-in, lossy): `INK2_READ_EXPERTS=3,3,8` reads long prompts 9-15 % faster with fewer experts in the
 loop's first two passes; off by default, and without it the output is the same bit for bit.
+**Quadro P5000 16 GB** (6 Dec one card, 9 Dec two, `build.sh --p5000`, sm_61): the same sources, built for the P5000;
+only the compile target differs. On one P5000 (`INK2_CARDS=1`): **30.6 tok/s** fresh writing, 38.2 on the edit, 246 tok/s
+reading a 53.2k prompt, 22.6 writing after it, with 8.8 GiB of experts in VRAM and 5.9 GiB in RAM (lossy `INK2_LOSSY=1`:
+34.0 / 45.1 / 253 / 24.9 within 4.0 GiB of RAM experts). On two P5000s (the default two-card build): the whole model in
+VRAM, 7.36 GiB of experts a card, **53.9 / 81.7 / 490 / 43.0** at the same CTX 57344. [docs/INKLING2-P5000.md](../docs/INKLING2-P5000.md).
 The full write-up: [docs/INKLING2.md](../docs/INKLING2.md).
 
 ```bash
 bash engine-inkling2/build.sh                 # build/ink2_v1, ink2_1c, ink2_tpb, ink2_pp, ink2_vis, ink2_tok + llama-tokenize (CPU)
+bash engine-inkling2/build.sh --p5000         # the same sources for a Quadro P5000 (sm_61); one card: INK2_CARDS=1, two: default
 bash engine-inkling2/setup.sh /data/inkling2  # model 17.6 GB + drafters 0.99 + 0.4 GB + projector 0.64 GB (--no-pictures: without), a venv
 bash engine-inkling2/run.sh /data/inkling2 [CTX=32768|256k|512k] [PORT=8080]   # log also in /data/inkling2/ink2-PORT.log
 INK2_CARDS=1 bash engine-inkling2/run.sh /data/inkling2   # one P100 (INK2_LOSSY=1: faster, ~2 GB less RAM, output changes)
@@ -83,6 +89,6 @@ load the CPU projector on first use), `resident` (preload and retain either devi
 preparation and reuse recent embeddings). GPU mode requires projector weights and a CUDA helper that reports GPU
 readiness. Rebuild older CUDA helpers with `build-vision-cuda.sh`. A resident GPU projector must encode a synthetic 1600×900 image before the server starts listening. An undecodable image is a
 request error. If the helper cannot encode an image or write its embeddings, the server reports a server error and
-restarts the helper on the next image that needs encoding. Requests can contain up to four images, each up to 16 MiB encoded. The experimental multi-conversation builds continue to serve text only.
+restarts the helper on the next image that needs encoding. A request can bring up to four new images (`INK2_MAX_IMAGES`), each up to 16 MiB encoded; images the embedding cache already holds (`INK2_IMAGE_CACHE_MB`, default 64) do not count, so an agent that resends its earlier pictures every turn keeps working. `INK2_MAX_IMAGES_TOTAL` (default 64) bounds the whole request. The experimental multi-conversation builds continue to serve text only.
 
 Run `python3 engine-inkling2/tools/vision_device_check.py` to check device selection and lifecycle with a simulated helper.

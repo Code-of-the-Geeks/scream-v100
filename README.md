@@ -48,6 +48,14 @@ cancels. Engineering log with every number and dead end:
 
 ## q4e engine highlights
 
+- 🆕 **Merged-sync re-bench + QSA2 A/B (29 Dec 2026):** the `sync/upstream-2026-12-28` build
+  (`bcea2a9`: upstream through `5d92a63` + packets A–E) re-benched on 2× V100 (GPU0+1, NVLink,
+  strict pins, stock 300 W — caps are root-only on this box): writing median **223.3** (reproduces
+  the 17 Dec 223.6 within noise), edits **517.2** py / **553.2** md (+6% vs the 17 Dec matrix in
+  both arms — candidate: the upstream prefill work since; not bisected), 38.8k read **3,776.8** /
+  write 182.7. QSA2 A/B (`Q4E_PF_QSA2` off vs on): a prefill-only knob as designed — read
+  3,776.8 → 3,882.8 (+2.8%), every decode class flat within noise. Full matrix: the benchmarks
+  park (`qwen4-35b-a3b.md`, 2026-12-29).
 - 🆕 **Third V100 + the 3-card large-prompt fix (17 Dec 2026):** q4e now serves Qwen4-35B-A3B
   UD-Q4_K_XL across **3× 16 GB V100** (auto-detection picks host exchange with fold). The first
   multi-chunk prefill (> 4,096 tok) at N=3 died with an illegal memory access (deterministic 3/3,
@@ -81,22 +89,64 @@ cancels. Engineering log with every number and dead end:
 - Engine changelog and full details (the two-agent slots, the thinking-cut no re-read, slot sizes, the fold over host legs):
   [docs/Q4E.md](docs/Q4E.md).
 
+## Flash-Next on the base engine — first V100 run (29 Dec 2026)
+
+The base `strata-split-2` engine (this port's own FNX build, `Makefile.v100`: sm_70 SASS over the
+`FNX_ARCH=60` compute paths, host-ring exchange) served **Qwen3.8-Flash-Next GSQ-RCO IQ3_S**
+(83.6 GB, 2 shards) on 2× 16 GB V100 for the first time — `sync/upstream-2026-12-28` @ `bcea2a9`,
+fill_profile GUIDE recipe (`--ram 96`: 29.8 GiB of routed experts in RAM), `--spec 4 --lookup 15`,
+YaRN ×2 → 524,288 ctx, MTP from the family-level packed `mtp-rt`, `FNX_SELFTEST=1` passed on both
+cards, sanity 391 exact, temp-0 determinism clean. Load 161.7 s. bench.py matrix (stock 300 W;
+cards drew 68–78 W, the cap never binding):
+
+| workload | tok/s |
+|---|---:|
+| writing (12 prompts × 300 tok, 3-run median) | **90.4** |
+| code edits (mean of 3) | **122.95** py / **121.5** md |
+| 38.8k-token read (cold) | **1,708.2** |
+| write after that read | **77.3** |
+
+Draft acceptance ~95.7% on the edit prompts. This run is N=2: base-FNX + Flash-Next at N=3 is
+untested in this repo (the CMake path ships a 2-card base and a 4-card POC; a 3-card path exists
+only as an unmerged downstream patch set) — the q4e engine's 3-card serving is proven (17 Dec
+entry above), and a `flash-next-n3` exploration branch was opened 29 Dec 2026. Numbers and
+method: the benchmarks park (`qwen3.8-flash-next.md`, 2026-12-29).
+
 ## Quick start (CUDA 12.9, host g++-13)
+
+Base engine (`strata-split-2` — the `FNX_ARCH=60` compute paths built for sm_70, NOTES §1):
 
 ```bash
 git clone https://github.com/Code-of-the-Geeks/scream-v100.git && cd scream-v100
-make -f Makefile.v100 -j4    # build-v100/strata-split-2, ~40 min (kernels_p2 ~25 min)
+# GG = a llama.cpp tree for the engine headers. The default ../ggml-pinned is a sibling
+# checkout a fresh clone does not have — point GG at a tree you keep (3cf03257 worked).
+# MODEL: q35 (default, Qwen4-35B-A3B kernels) or fnx (Flash-Next family, FNX_Q35=0).
+make -f Makefile.v100 GG=/path/to/llama.cpp MODEL=q35 -j4   # -> build-v100/strata-split-2
 ```
 
-Model: [Unsloth Qwen4-35B-A3B UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
-(36 GB merged single file, Apache-2.0, sha256 `fbb5c8fd...9f595b` verified). Serve through Strata
-v0.2.9's server with a terminal config pointing `exe` at `strata-split-2` — working config, unit
-file and the Strata serve patches: [tools/v100/serve/](tools/v100/serve/) and
-[patches/serve/](patches/serve/). Bench kit: [tools/v100/](tools/v100/) (`bench.py`, `drive.py`,
-`mkvocab.py`, `mkneedle.py`). Runtime for two cards:
-`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 CUDA_MODULE_LOADING=EAGER` plus upstream's
-2x P100 profile (`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) and `FNX_PLE_RAM=1`; `FNX_SELFTEST=1`
-once per build.
+`-j4` is the safe default (~40 min, kernels_p2 dominates); edouble's 128 GB box built `-j12`
+in 16.3 min. Build into a fresh OUT dir — the Makefile does not track .cuh dependencies (NOTES
+follow-up), and a stale dir can hide header changes.
+
+Model (Qwen4): [Unsloth Qwen4-35B-A3B UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+(36 GB merged single file, Apache-2.0, sha256 `fbb5c8fd...9f595b` verified). Flash-Next (the
+first run above): [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
+`IQ3_S/` 2 shards (83.6 GB) + the family-level packed MTP (`Strata-data/mtp/rt`, quantization-
+independent) + `--draft-vocab engine/data/draft_vocab_sl.bin`.
+
+Serve through Strata v0.2.9's server with a terminal config pointing `exe` at `strata-split-2` —
+working config, unit file and the Strata serve patches: [tools/v100/serve/](tools/v100/serve/)
+and [patches/serve/](patches/serve/). Bench kit: [tools/v100/](tools/v100/) (`bench.py`,
+`drive.py`, `mkvocab.py`, `mkneedle.py`). Runtime for two cards:
+`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 CUDA_MODULE_LOADING=EAGER` (lazy module
+loading deadlocks the spinning kernels) plus the profile's env: upstream's 2x P100 profile
+(`FNX_ARENA=1`, `FNX_EXPERT_RAM_GIB=0`, ...) and `FNX_PLE_RAM=1` fits the 36 GB Qwen4 file on two
+16 GB cards; IQ3_S (83.6 GB) needs expert RAM offload instead (`--ram 96` →
+`FNX_EXPERT_RAM_GIB=29.0`, routed experts ranked by `expert-routes.bin`); `FNX_SELFTEST=1` once
+per build. The q4e engine ([docs/Q4E.md](docs/Q4E.md)) builds separately:
+`CUDA=/usr/local/cuda-12.9 HOSTCXX=g++-13 ARCH=sm_70 bash engine-q4e/build.sh` — pin both
+explicitly (edouble has no nvcc on PATH, `/usr/local/cuda` is 13.2, which build.sh rejects, and
+the default g++ 15.2 is above CUDA 12.x's gcc_max=14).
 
 ## What the port changed
 

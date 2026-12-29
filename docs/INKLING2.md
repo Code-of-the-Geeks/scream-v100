@@ -14,7 +14,13 @@ them, and code in a prompt is tokenized as written. **Short pieces 18-22 % faste
 409, the experts of the last 4 layers no longer go through f32 copies. **One P100 too** (23 Nov, `ink2_1c`,
 [below](#one-p100-ink2_1c-23-nov)): `INK2_CARDS=1`, the most used experts in VRAM and the rest in RAM with an on-card cache,
 40 tok/s fresh writing exactly (45/45 functions, as two cards) within 8 GB of RAM, or 48 tok/s within 6 GB with the lossy
-`INK2_LOSSY=1`. **Several chats at once** (24 Nov, two test builds, [below](#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)):
+`INK2_LOSSY=1`. **One Quadro P5000 16 GB too** (6 Dec, `build.sh --p5000`, mdh-technics's run): the same sources built for
+sm_61, run with `INK2_CARDS=1` on one P5000; 16 GB like the one-card P100 and the same expert placement rule, 30.6 tok/s
+fresh writing, 38.2 on the edit and 246 tok/s reading 53.2k at CTX 57344, details in
+[INKLING2-P5000.md](INKLING2-P5000.md). **Two P5000s too** (9 Dec, the default two-card build, mdh-technics's run): the
+whole model in VRAM (7.36 GiB of experts a card), 53.9 tok/s fresh writing, 81.7 on the edit and 490 tok/s reading 53.2k at
+the same context. **Several chats at once** (24 Nov, two test builds,
+[below](#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)):
 `INK2_MULTI=tpb` writes for up to 4 agents together, 121 / 134 / 136 tok/s in all for 2 / 3 / 4 instead of ~85 one after another,
 while a single chat stays bit for bit `ink2_v1`; `INK2_MULTI=pp`, a pipeline with half of the layers on each card, reaches
 148 tok/s with 4 and 162-166 with 6. Every conversation's output is the same alone and beside the others. **Reading 3 % faster
@@ -42,9 +48,9 @@ Thinking Machines' **Inkling 2 Mini** (26.4B MoE: 24 layers, layers 6-17 run thr
 per token, a 1,024-token window on most layers, one full-attention layer in six, NVFP4 experts) on the same two P100s as
 Scream P100's Flash-Next, with an **engine of its own**, `ink2` (`engine-inkling2/`): Strata's split engine does not know the
 looped layers, the depth mixing, the loop controllers and messages, the short convolutions, the relative position bias with
-a sink logit, or the DSpark drafter, so we wrote one with the same idea. **`ink2` is not a Strata fork:** its engine, kernels,
-GGUF reader and server are written for Inkling 2 and hold no Strata code; it links llama.cpp only for the tokenizer and
-the picture encoder. **Both cards work on every layer at once**, and
+a sink logit, or the DSpark drafter, so we wrote our own engine with the same idea, which we know from [Strata](https://github.com/Niko1221/Strata) and
+[sFNX](https://github.com/johnfink8/sfnx). Its kernels, GGUF reader and server are written for Inkling 2; it links llama.cpp for the
+tokenizer and the picture encoder. **Both cards work on every layer at once**, and
 here the **whole model sits in VRAM** (8.9 GB a card): no RAM tier, no PCIe streaming of experts.
 
 ## Speed

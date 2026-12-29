@@ -485,9 +485,54 @@ unique run-ID lines so no prefix-cache hits — `cached_tokens` 0 everywhere):
   P1000 `cuda_device 2`). E2E: red/green/white test PNG -> "red left half, a green right half, and a small
   white square in the lower-left corner" (0.71 s). Text sanity after the vision restart: 391.
 - Bench harness, fixtures and the drift analysis live in genz840 `~/.hermes/cache/scratch/q4e-spike` +
-  `q4e-diff` (scratch, prunable) — archiving into `docs/v100/` is an open offer, not done yet.- Fork merge verification (2026-12-09): both engines rebuilt from the merged tree. `strata-split-2`
+  `q4e-diff` (scratch, prunable) — archiving into `docs/v100/` is an open offer, not done yet.
+- Fork merge verification (2026-12-09): both engines rebuilt from the merged tree. `strata-split-2`
   (Makefile.v100, out-of-tree `B=build-v100-mergecheck`): `FNX_SELFTEST=1` **passed on both cards**
   (wmma, expert tile, dense product, dp4a, recurrent step), loaded in 47.4 s (ctx 262144, MTP K=2,
   int8 KV pool 808,320 free), sanity 391. q4e (build.sh + sm_70 flag): loaded in 75.7 s, sanity 391,
   generated 202.9 tok/s (drafts 10/16) with the Dec-7 blob. Deployed binaries untouched throughout
   (rollback = the original build-v100 tree); mergecheck artifacts deleted after verification.
+
+## 18. First Flash-Next run on the base engine: IQ3_S on 2× V100 (2026-12-29)
+
+The merged-sync tree (`sync/upstream-2026-12-28` @ `bcea2a9`, probe worktree
+`~/llmstuff/scream-p100-fnx-v100-probe`) served Qwen3.8-Flash-Next GSQ-RCO IQ3_S for the first
+time — the base FNX engine (`strata-split-2`), owner-directed overnight window. The same window
+re-benched the q4e merged build: §17-era numbers reproduced (writing median 223.3 vs 17 Dec
+223.6; edits +6 % in both arms — candidate: upstream prefill work since, not bisected;
+`Q4E_PF_QSA2` off/on: read 3,776.8 → 3,882.8 (+2.8 %), decode classes flat — a prefill-only knob
+as designed).
+
+- Build: `make -f Makefile.v100 GG=<tree>/third_party/llama.cpp MODEL=fnx -j12` (16.3 min, fresh
+  `build-v100/`). `MODEL=fnx` = `FNX_Q35=0` (flash-next kernel family); the default `GG`
+  (`../ggml-pinned`) is a sibling checkout absent from a fresh clone — point it at a tree
+  carrying the pinned headers (3cf03257 worked).
+- Model: IQ3_S 2 shards (54,817,524,224 + 28,800,138,432 B, HF sizes verified) staged at
+  `/mnt/nvme/flash-next-iq3s/`; MTP = family-level packed `mtp-rt` (23 Nov), draft vocab
+  `engine/data/draft_vocab_sl.bin`; config per fill_profile GUIDE: `--ram 96` →
+  `FNX_EXPERT_RAM_GIB=29.0` (15,027/24,576 routed experts in RAM; 428 coldest moved for a
+  146 MiB VRAM shortfall), `--spec 4 --lookup 15`, `--max-context 524288` (YaRN ×2 from
+  262,144), text-only, conversation cache 4,000 MiB.
+- Env: `CUDA_MODULE_LOADING=EAGER`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `FNX_SELFTEST=1`.
+- Gates all passed: selftest both cards (wmma, expert tile, dense product, dp4a, recurrent step
+  vs scalar reference); host-ring confirmed in-log ("cards exchange through page-locked host
+  memory; peer access is never enabled"); load 161.7 s; sanity 391 exact; temp-0 determinism;
+  no degeneration; K/V int8 pool 520,128 positions free; 303 MiB free per card at serve.
+- Numbers (bench.py, fixtures strata-fx-v029; stock 300 W — cards drew 68-78 W, the cap never
+  binding; 32-44 °C): writing median **90.4** (90.31/90.53/90.40, ±0.1 %; per-prompt 84.2-98.9);
+  edits py **122.95** / md **121.5** (draft acceptance ~95.7 %, verify ~95.5 ms/round); 38.8k
+  cold read **1,708.2** (25.4 s wall); write-after **77.3**. N=3 untested for base FNX +
+  Flash-Next in this repo (the CMake path ships 2-card base / 4-card POC; 3-card exists only as
+  an unmerged downstream patch set; q4e's 3-card serving is proven — README 17 Dec entry) —
+  exploration branch `flash-next-n3` opened.
+- Run history (full evidence in the genz840 overnight decision log): run-1 died to an ssh drop
+  whose EXIT trap mislabelled it "HW abort" (heretic untouched — verified); a fetch-gate bug
+  (comparing current sizes against preflight-partial sizes) fixed to consecutive-sample
+  stability. Runs 2-3 built through the CMake path: run-2 died on the engine's own guards
+  (PF_JOB=96 GP100-only in kernels.hpp; the moe_mma m8n8k4 path laid out for 64-row jobs);
+  run-3 (PF_JOB=64) compiled every kernel for sm_70, then died at LINK on undefined
+  `fnx_wait_stats_report` — the CUDA def (§1: `engine/src/v100/wait_stats.cpp`) is wired only in
+  Makefile.v100, not in CMake. Lesson: the V100 base-engine build system IS Makefile.v100; the
+  CMake path is P100/AMD. Run-4 clean (this section).
+- Teardown verified: engine stopped, cards 0/1 back at 0 MiB; heretic (nemochonk-minion,
+  :8093) stub-gate restarted and serving (HTTP 200 on its tailnet bind); q4e prod untouched.
