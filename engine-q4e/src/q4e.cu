@@ -220,9 +220,10 @@ std::vector<uint8_t> take_cols_z(const GTensor& t, const std::vector<std::pair<i
     return out;
 }
 
+void dev_malloc(void** p, size_t bytes, const char* who);   // below : a failed allocation says who asked, how much, on which card and what it had left (issue #56)
 uint8_t* upload(const void* p, size_t n) {
     uint8_t* d;
-    CK(cudaMalloc(&d, n ? n : 1));
+    dev_malloc((void**) &d, n ? n : 1, "upload");
     if (n) CK(cudaMemcpy(d, p, n, cudaMemcpyHostToDevice));
     return d;
 }
