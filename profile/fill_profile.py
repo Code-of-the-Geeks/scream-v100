@@ -190,8 +190,8 @@ def main():
     if a.fast and a.route_prior != "0":
         sys.exit("--fast sets FNX_ROUTE_PRIOR=1.0 itself: leave --route-prior out")
     cards = a.gpu.split(",")
-    # flash-next-n3 (2026-12-29): N-card wiring — any number of distinct card numbers; the engine
-    # itself refuses at load when the device count does not match its NCARD (model.cpp).
+    # --gpu takes any number of distinct card numbers; the engine itself refuses at load when
+    # the device count does not match its NCARD (model.cpp).
     if not all(c.strip().isdigit() for c in cards) or len(set(c.strip() for c in cards)) != len(cards):
         sys.exit("--gpu: distinct card numbers, e.g. 0,1 or 0,1,2")
     template, files = MODELS[a.model]
