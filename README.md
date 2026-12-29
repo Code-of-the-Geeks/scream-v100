@@ -48,6 +48,14 @@ cancels. Engineering log with every number and dead end:
 
 ## q4e engine highlights
 
+- 🆕 **Merged-sync re-bench + QSA2 A/B (29 Dec 2026):** the `sync/upstream-2026-12-28` build
+  (`bcea2a9`: upstream through `5d92a63` + packets A–E) re-benched on 2× V100 (GPU0+1, NVLink,
+  strict pins, stock 300 W — caps are root-only on this box): writing median **223.3** (reproduces
+  the 17 Dec 223.6 within noise), edits **517.2** py / **553.2** md (+6% vs the 17 Dec matrix in
+  both arms — candidate: the upstream prefill work since; not bisected), 38.8k read **3,776.8** /
+  write 182.7. QSA2 A/B (`Q4E_PF_QSA2` off vs on): a prefill-only knob as designed — read
+  3,776.8 → 3,882.8 (+2.8%), every decode class flat within noise. Full matrix: the benchmarks
+  park (`qwen4-35b-a3b.md`, 2026-12-29).
 - 🆕 **Third V100 + the 3-card large-prompt fix (17 Dec 2026):** q4e now serves Qwen4-35B-A3B
   UD-Q4_K_XL across **3× 16 GB V100** (auto-detection picks host exchange with fold). The first
   multi-chunk prefill (> 4,096 tok) at N=3 died with an illegal memory access (deterministic 3/3,
@@ -80,6 +88,26 @@ cancels. Engineering log with every number and dead end:
   (its context and speed: the entry above). [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
 - Engine changelog and full details (the two-agent slots, the thinking-cut no re-read, slot sizes, the fold over host legs):
   [docs/Q4E.md](docs/Q4E.md).
+
+## Flash-Next on the base engine — first V100 run (29 Dec 2026)
+
+The base `strata-split-2` engine (this port's own FNX build, `Makefile.v100`: sm_70 SASS over the
+`FNX_ARCH=60` compute paths, host-ring exchange) served **Qwen3.8-Flash-Next GSQ-RCO IQ3_S**
+(83.6 GB, 2 shards) on 2× 16 GB V100 for the first time — `sync/upstream-2026-12-28` @ `bcea2a9`,
+fill_profile GUIDE recipe (`--ram 96`: 29.8 GiB of routed experts in RAM), `--spec 4 --lookup 15`,
+YaRN ×2 → 524,288 ctx, MTP from the family-level packed `mtp-rt`, `FNX_SELFTEST=1` passed on both
+cards, sanity 391 exact, temp-0 determinism clean. Load 161.7 s. bench.py matrix (stock 300 W;
+cards drew 68–78 W, the cap never binding):
+
+| workload | tok/s |
+|---|---:|
+| writing (12 prompts × 300 tok, 3-run median) | **90.4** |
+| code edits (mean of 3) | **122.95** py / **121.5** md |
+| 38.8k-token read (cold) | **1,708.2** |
+| write after that read | **77.3** |
+
+Draft acceptance ~95.7% on the edit prompts. N=3 is not offered by this repo's build (2-card base,
+4-card POC only). Numbers and method: the benchmarks park (`qwen3.8-flash-next.md`, 2026-12-29).
 
 ## Quick start (CUDA 12.9, host g++-13)
 
