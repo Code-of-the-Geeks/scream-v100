@@ -1,5 +1,10 @@
-# Makefile.v100: the two-card engine for 2x Tesla V100 (sm_70), CUDA 12.x. No HIP, no gfx906 shim.
-#   make -f Makefile.v100 -j4                  -> build-v100/strata-split-2
+# Makefile.v100: the split engine for NVIDIA V100 (sm_70), CUDA 12.x. No HIP, no gfx906 shim.
+#   make -f Makefile.v100 NCARD=2 -j4          -> build-v100/strata-split-2
+# NCARD picks the card count the engine is built for. The supported counts are 2, 3, 4, 6 and 8
+# (card_split.hpp checks the shapes' divisibility at compile time): Flash-Next's shapes allow 3,
+# Qwen4's 16 query heads allow 2, 4 and 8. The two-card-only features (FNX_PF_SP, FNX_LAT_SPLIT,
+# DFlash2) keep their call paths gated to NCARD == 2; their bodies refuse at runtime at other
+# counts, so an N-card build compiles clean without touching them.
 # Native sm_70 code (-gencode) over the P100 compute paths (FNX_ARCH=60): the upstream sm_70 paths (FNX_ARCH=70, tensor-core
 # expert tiles) have no kernel for the repacked Q6_K experts of Qwen4-35B-A3B (moe_mma.cu). FNX_CARD_ARCH is what the card check
 # demands. Compile flags are engine/CMakeLists.txt's.
