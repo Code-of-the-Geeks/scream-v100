@@ -1966,6 +1966,7 @@ struct Engine {
     cudaGraphExec_t d2_ge[2] = {};
     void load_d2(const std::string& gguf) {
         static_assert(D2N == N && D2T == TMAX, "q4e_d2.hpp's sizes");
+        if (nc != 2) throw std::runtime_error("q4e: Q4E_DFLASH2 requires exactly two cards (the drafter's device and stream arrays are dev[2]/st[2])");   // D4 (owner 2026-12-28)
         const int dev[2] = {k[0].dev, k[1].dev};
         const cudaStream_t st[2] = {k[0].st, k[1].st};
         d2 = std::make_unique<D2Drafter>(gguf, dev, st, p2p, VOCAB);
@@ -4076,9 +4077,10 @@ struct Engine {
             for (size_t i : ord)
                 if (park[i].off != to[i]) std::memmove(park_pool[c] + to[i], park_pool[c] + park[i].off, park[i].bytes);
         };
-        std::thread t1(move, (int) k[1].c);
+        std::vector<std::thread> ts;
+        for (size_t c = 1; c < k.size(); ++c) ts.emplace_back(move, (int) k[c].c);
         move(k[0].c);
-        t1.join();
+        for (auto& t : ts) t.join();
         for (size_t i = 0; i < park.size(); ++i) {
             park[i].off = to[i];
             for (auto& kc : k) park[i].h[kc.c] = park_pool[kc.c] + to[i];
@@ -4146,6 +4148,7 @@ struct Engine {
     bool park_swap(int i) {
         static const bool on = [] { const char* e = std::getenv("Q4E_PARK_SWAP"); return !(e && std::string(e) == "0"); }();
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
+        if (nc != 2) return false;   // D4 (owner 2026-12-28): the swap machinery is hard-wired to two cards (parts[2], cardb[2] indexed by kc.c); the caller's park_slot path is the designed fallback
         if (!on || !kv_tier || !park_cap() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin) return false;
         const std::vector<int> h = slot_hist(0);
         const int na = (int) h.size(), nb = (int) park[(size_t) i].toks.size();
